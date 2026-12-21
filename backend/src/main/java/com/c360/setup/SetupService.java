@@ -80,7 +80,7 @@ public class SetupService {
                 .orElseThrow(() -> new SetupRequiredException(tenant));
     }
 
-    /** The effective draft: what the scan generated plus the admin's overrides. */
+    /** The effective draft: what the scan generated plus the admin's overrides, never masking less than the live version. */
     public DomainPack effectiveDraft(String tenant) { return compose(draft(tenant)).pack(); }
 
     public Long liveVersion(String tenant) { return config.head(tenant).map(ConfigHead::activeVersion).orElse(null); }
@@ -117,10 +117,11 @@ public class SetupService {
         if (revision == null) throw new IllegalArgumentException("revision is required");
         var d = draft(tenant);
         if (d.revision() != revision) throw stale();
+        var headRevision = headRevision(tenant);   // before any live mask is read, so a publish in between is a 409
         var eff = compose(d);
         var result = validation(d, eff);
         if (!result.ok()) throw invalid(result, "The draft is not valid, so it was not published.");
-        var version = publishPack(tenant, eff.pack(), d.schema(), note, actor, d.revision());
+        var version = publishPack(tenant, headRevision, eff.pack(), d.schema(), note, actor, d.revision());
         try {
             config.replaceOps(tenant, d.revision(), d.ops());   // moves the revision; HEAD already refuses this one a second time
         } catch (StaleRevisionException e) {
@@ -158,10 +159,18 @@ public class SetupService {
         if (head.activeVersion() != null && head.activeVersion() == number) return number;
         var schema = config.latestSnapshot(tenant).orElse(target.schema());
         var floor = new TreeSet<String>(DraftComposer.typedFloor(schema, modulesOf(target.pack())));
+        var live = new TreeSet<String>();
         if (head.activeVersion() != null) {
-            config.version(tenant, head.activeVersion()).ifPresent(a -> floor.addAll(a.pack().maskedFields()));
+            config.version(tenant, head.activeVersion()).ifPresent(a -> live.addAll(a.pack().maskedFields()));
         }
-        var result = validator.validate(target.pack(), schema, floor);
+        floor.addAll(live);
+        var checked = validator.validate(target.pack(), schema, floor);
+        // The validator skips floor fields the latest scan no longer has, but a live mask must survive regardless.
+        var errors = new ArrayList<>(checked.errors());
+        live.stream().filter(f -> !target.pack().maskedFields().contains(f))
+                .map(f -> new Validation.Issue("maskedFields[" + f + "]", f + " must stay masked."))
+                .filter(i -> !errors.contains(i)).forEach(errors::add);
+        var result = new Validation(errors.isEmpty(), List.copyOf(errors), checked.warnings());
         if (!result.ok()) throw invalid(result, "Version " + number + " cannot go live: it fails today's checks or would loosen the masks.");
         var next = new ConfigHead(head.revision() + 1, head.nextVersion(), number, head.published(), head.sourceDraftRevision());
         if (!config.casHead(tenant, head.revision(), next)) throw stale();
@@ -182,6 +191,7 @@ public class SetupService {
      * An edit can add masking but never remove what the scan decided to mask, and it must be for this org.
      */
     public DomainPack approve(String tenant, DomainPack edited, String actor) {
+        var headRevision = headRevision(tenant);   // before any live mask is read, as in publish
         var draft = config.findDraft(tenant);
         DomainPack proposal;
         OrgSchema schema;
@@ -202,28 +212,42 @@ public class SetupService {
         if (base.maskedFields() != null) masked.addAll(base.maskedFields());
         // A client body may leave lists, layout, domain or evidence out; the engine and ui-config need them present.
         var holdings = base.holdings() == null ? List.<DomainPack.HoldingSource>of() : base.holdings();
+        // The currency field follows from the module, so an edited body cannot leave it out and get currencies added up.
+        if (schema != null) {
+            var known = schema;
+            holdings = holdings.stream().map(h -> h.withCurrencyField(AutoMapper.currencyField(known.module(h.module())))).toList();
+        }
         var timeline = base.timeline() == null ? List.<DomainPack.TimelineSource>of() : base.timeline();
         var domain = base.domain() != null ? base.domain() : proposal.domain();
-        var layout = base.layout() != null ? base.layout() : Layouts.forDomain(domain, holdings);
+        var contacts = base.contacts();
+        var layout = base.layout() != null ? base.layout() : Layouts.forDomain(domain, holdings,
+                base.customer() == null ? null : base.customer().module(), contacts);
+        // An edit can change the customer module or add contacts, so floor the modules it ends up reading.
+        floor.addAll(DraftComposer.typedFloor(schema, modulesOf(base)));
+        masked.addAll(floor);
         var evidence = base.evidence() == null ? List.<String>of() : base.evidence();
         var approved = new DomainPack(base.tenantId(), domain, base.confidence(), DomainPack.Status.APPROVED,
-                base.customer(), holdings, timeline, masked, layout, evidence);
+                base.customer(), holdings, timeline, masked, layout, evidence, contacts);
         var result = validator.validate(approved, schema, floor);
         if (!result.ok()) throw invalid(result, "The pack is not valid, so it was not approved.");
-        publishPack(tenant, approved, schema, "approved", actor, null);
+        publishPack(tenant, headRevision, approved, schema, "approved", actor, null);
         return approved;
     }
 
     // ---- internals
 
-    /** sourceDraftRevision is the draft this publishes (null for a legacy approve without one); HEAD refuses it twice. */
-    private ConfigVersion publishPack(String tenant, DomainPack pack, OrgSchema schema, String note, String actor, Long sourceDraftRevision) {
+    private long headRevision(String tenant) { return config.head(tenant).map(ConfigHead::revision).orElse(0L); }
+
+    /**
+     * expectedRevision is the HEAD revision the pack was checked against.
+     * sourceDraftRevision is the draft this publishes (null for a legacy approve without one); HEAD refuses it twice.
+     */
+    private ConfigVersion publishPack(String tenant, long expectedRevision, DomainPack pack, OrgSchema schema, String note, String actor, Long sourceDraftRevision) {
         var live = new DomainPack(pack.tenantId(), pack.domain(), pack.confidence(), DomainPack.Status.APPROVED, pack.customer(),
-                pack.holdings(), pack.timeline(), pack.maskedFields(), pack.layout(), pack.evidence());
-        var revision = config.head(tenant).map(ConfigHead::revision).orElse(0L);
+                pack.holdings(), pack.timeline(), pack.maskedFields(), pack.layout(), pack.evidence(), pack.contacts());
         ConfigVersion version;
         try {
-            version = config.publish(tenant, revision, new ConfigStore.Publication(Instant.now(), actor, note, live, schema, sourceDraftRevision));
+            version = config.publish(tenant, expectedRevision, new ConfigStore.Publication(Instant.now(), actor, note, live, schema, sourceDraftRevision));
         } catch (StaleRevisionException e) {
             throw stale();
         }
@@ -236,12 +260,14 @@ public class SetupService {
         return config.findDraft(tenant).orElseThrow(() -> new SetupRequiredException(tenant));
     }
 
-    private static DraftComposer.Effective compose(DraftState d) {
-        return DraftComposer.compose(d.generated(), d.schema(), d.ops(), d.ops().size());
+    private DraftComposer.Effective compose(DraftState d) {
+        return DraftComposer.compose(d.generated(), d.schema(), d.ops(), d.ops().size(),
+                withLiveMasks(d.generated().tenantId(), java.util.Set.of()));
     }
 
     private Validation validation(DraftState d, DraftComposer.Effective eff) {
-        var v = validator.validate(eff.pack(), d.schema(), withLiveMasks(eff.pack().tenantId(), eff.floor()));
+        // eff.floor() already holds the live masks, read once by compose(), so one check sees one snapshot.
+        var v = validator.validate(eff.pack(), d.schema(), eff.floor());
         var warnings = new ArrayList<>(eff.warnings());
         warnings.addAll(v.warnings());
         var errors = new ArrayList<>(eff.errors());
@@ -262,8 +288,9 @@ public class SetupService {
         var pack = eff.pack();
         return new DraftView(d.revision(), pack.domain(), pack.confidence(), pack, d.ops(), schemaView(d.schema(), pack),
                 validation(d, eff),
-                eff.sources().stream().map(s -> new SourceView(s.id(), s.kind(), s.module(), s.label(), s.enabled())).toList(),
-                List.copyOf(withLiveMasks(pack.tenantId(), eff.floor())), liveVersion(pack.tenantId()));
+                eff.sources().stream().map(s -> new SourceView(s.id(), s.kind(), s.module(), s.label(), s.enabled(),
+                        DomainTemplates.label(s.concept()))).toList(),
+                List.copyOf(eff.floor()), liveVersion(pack.tenantId()));
     }
 
     private static SchemaView schemaView(OrgSchema schema, DomainPack pack) {
@@ -285,7 +312,8 @@ public class SetupService {
     private static List<String> modulesOf(DomainPack pack) {
         var out = new ArrayList<String>();
         if (pack.customer() != null && pack.customer().module() != null) out.add(pack.customer().module());
-        pack.holdings().forEach(h -> out.add(h.module()));
+        if (pack.holdings() != null) pack.holdings().forEach(h -> out.add(h.module()));
+        pack.contacts().forEach(c -> out.add(c.module()));
         return out;
     }
 

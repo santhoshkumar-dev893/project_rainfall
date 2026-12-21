@@ -6,6 +6,8 @@ import com.c360.config.C360Properties;
 import com.c360.model.Customer360;
 import com.c360.model.CustomerProfile;
 import com.c360.model.Holding;
+import com.c360.model.Insights;
+import com.c360.model.RelatedContact;
 import com.c360.model.SourceState;
 import com.c360.model.SourceStatus;
 import com.c360.model.TimelineEvent;
@@ -17,6 +19,7 @@ import com.c360.zoho.RowPage;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -74,23 +77,43 @@ public class Customer360Engine {
             timelineReads.add(new Pending<>(t.module() + "|" + t.relatedList(), "timeline", t.channel(), t.module(),
                     pool.submit(() -> readTimeline(tenant, crm, pack, customerId, t))));
         }
+        var contactReads = new ArrayList<Pending<RelatedContact>>();
+        for (var c : pack.contacts()) {
+            contactReads.add(new Pending<>(c.module() + "|" + c.relatedList(), "contacts", c.label(), c.module(),
+                    pool.submit(() -> readContacts(tenant, crm, pack, customerId, c))));
+        }
         CustomerProfile who;
         try {
             who = await(profile, deadline);
         } catch (RuntimeException e) {
             holdingReads.forEach(p -> p.future().cancel(true));
             timelineReads.forEach(p -> p.future().cancel(true));
+            contactReads.forEach(p -> p.future().cancel(true));
             throw e;
         }
         var sources = new ArrayList<SourceStatus>();
         var holdings = new ArrayList<Holding>();
-        for (var p : holdingReads) holdings.addAll(collect(tenant, p, deadline, sources));
+        // What each source returned is kept apart as well, so totals are never added across sources.
+        var holdingData = new ArrayList<InsightsBuilder.HoldingData>();
+        for (int i = 0; i < holdingReads.size(); i++) {
+            var items = collect(tenant, holdingReads.get(i), deadline, sources);
+            holdings.addAll(items);
+            holdingData.add(new InsightsBuilder.HoldingData(pack.holdings().get(i), items, sources.getLast()));
+        }
         var events = new ArrayList<TimelineEvent>();
-        for (var p : timelineReads) events.addAll(collect(tenant, p, deadline, sources));
+        var timelineData = new ArrayList<InsightsBuilder.TimelineData>();
+        for (int i = 0; i < timelineReads.size(); i++) {
+            var items = collect(tenant, timelineReads.get(i), deadline, sources);
+            events.addAll(items);
+            timelineData.add(new InsightsBuilder.TimelineData(pack.timeline().get(i), items, sources.getLast()));
+        }
+        var contacts = new ArrayList<RelatedContact>();
+        for (var p : contactReads) contacts.addAll(collect(tenant, p, deadline, sources));
         var timeline = events.stream()
                 .sorted(Comparator.comparing(TimelineEvent::at, Comparator.nullsLast(Comparator.reverseOrder())))
                 .limit(TIMELINE_LIMIT).toList();
-        return new Customer360(pack.domain(), who, holdings, timeline, Map.of(), sources);
+        Insights insights = InsightsBuilder.build(pack.maskedFields(), holdingData, timelineData, java.time.LocalDate.now());
+        return new Customer360(pack.domain(), who, holdings, timeline, insights, sources, contacts);
     }
 
     /** One source being read: where it is in the pack, plus the running read. */
@@ -185,12 +208,13 @@ public class Customer360Engine {
             return field == null ? null : emit(pack, c.module(), field, r.get(field), false);
         };
         return new CustomerProfile(id, v.apply("displayName"), v.apply("organisation"), v.apply("segment"),
-                v.apply("email"), v.apply("phone"));
+                v.apply("email"), v.apply("phone"), v.apply("industry"), v.apply("owner"));
     }
 
     private Read<Holding> readHoldings(String tenant, CrmClient crm, DomainPack pack, String id, DomainPack.HoldingSource h)
             throws InterruptedException {
-        var fields = Stream.of(h.nameField(), h.valueField(), h.statusField(), h.typeField(), h.refField())
+        var fields = Stream.of(h.nameField(), h.valueField(), h.statusField(), h.typeField(), h.refField(),
+                        h.currencyField(), h.dateField())
                 .filter(Objects::nonNull).collect(Collectors.joining(","));
         return read(tenant, h.module(), () -> fetchRows(crm, pack, id, h.module(), h.relatedList(), fields, null), rows -> {
             var out = new ArrayList<Holding>();
@@ -202,7 +226,37 @@ public class Customer360Engine {
                         label(h.label(), name, ref),
                         r.get(h.valueField()) instanceof Number n ? new BigDecimal(n.toString()) : null,
                         h.statusField() == null ? null : emit(pack, h.module(), h.statusField(), r.get(h.statusField()), false),
-                        Map.of("source", h.label())));
+                        attributes(pack, h, r)));
+            }
+            return out;
+        });
+    }
+
+    /** The source label, plus the row's currency and renewal date when the source maps them. */
+    private static Map<String, Object> attributes(DomainPack pack, DomainPack.HoldingSource h, Map<String, Object> row) {
+        var out = new LinkedHashMap<String, Object>();
+        out.put("source", h.label());
+        var currency = h.currencyField() == null ? null : emit(pack, h.module(), h.currencyField(), row.get(h.currencyField()), false);
+        if (currency != null) out.put("currency", currency);
+        // A masked date is left out altogether: masking the last characters would still show the month and day.
+        var due = h.dateField() == null || pack.maskedFields().contains(h.module() + "." + h.dateField()) ? null : emit(pack, h.module(), h.dateField(), row.get(h.dateField()), false);
+        if (due != null) out.put("due", due);
+        return out;
+    }
+
+    private Read<RelatedContact> readContacts(String tenant, CrmClient crm, DomainPack pack, String id, DomainPack.ContactSource c)
+            throws InterruptedException {
+        var fields = Stream.of(c.nameField(), c.emailField(), c.phoneField(), c.roleField())
+                .filter(Objects::nonNull).collect(Collectors.joining(","));
+        return read(tenant, c.module(), () -> fetchRows(crm, pack, id, c.module(), c.relatedList(), fields, null), rows -> {
+            var out = new ArrayList<RelatedContact>();
+            for (var r : rows) {
+                // Email, phone and title are scrubbed as well as masked, so an unmasked mapping cannot show identifiers.
+                out.add(new RelatedContact(emit(pack, c.module(), "id", r.get("id"), false),
+                        emit(pack, c.module(), c.nameField(), r.get(c.nameField()), false),
+                        c.roleField() == null ? null : emit(pack, c.module(), c.roleField(), r.get(c.roleField()), true),
+                        c.emailField() == null ? null : emit(pack, c.module(), c.emailField(), r.get(c.emailField()), true),
+                        c.phoneField() == null ? null : emit(pack, c.module(), c.phoneField(), r.get(c.phoneField()), true)));
             }
             return out;
         });

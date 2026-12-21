@@ -25,7 +25,7 @@
       return body;
     }
 
-    // The only Zoho-specific code: which org (tenant) and which Contact is open.
+    // The only Zoho-specific code: which org (tenant) and which record (Account or Contact) is open.
     ZOHO.embeddedApp.on("PageLoad", async function (ctx) {
       var el = document.getElementById("c360");
       el.request = function (url) { return viaConnection(url, "GET"); };

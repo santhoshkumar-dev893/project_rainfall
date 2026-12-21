@@ -40,6 +40,11 @@ public class ConfigValidator {
             optional(m, h.statusField(), w + ".statusField", errors);
             optional(m, h.typeField(), w + ".typeField", errors);
             optional(m, h.refField(), w + ".refField", errors);
+            var date = optional(m, h.dateField(), w + ".dateField", errors);
+            if (date != null && !DATES.contains(type(date))) {
+                errors.add(new Issue(w + ".dateField", "The date field must be a date or datetime field, not " + type(date) + "."));
+            }
+            // No locked() check: a masked date is never sent out, and its due tile says it is hidden.
             // A masked field may only be shown as a masked reference, never as the name, type, status or value.
             locked(floor, h.module(), h.nameField(), w + ".nameField", errors);
             locked(floor, h.module(), h.valueField(), w + ".valueField", errors);
@@ -68,6 +73,19 @@ public class ConfigValidator {
             locked(floor, t.module(), t.summaryField(), w + ".summaryField", errors);
             locked(floor, t.module(), t.kindField(), w + ".kindField", errors);
             path(schema, customerMeta, customerModule, t.module(), t.relatedList(), w, errors, warnings);
+        }
+
+        for (var c : pack.contacts()) {
+            var id = c.module() + "|" + c.relatedList();
+            var w = "contacts[" + id + "]";
+            if (!seen.add(id)) errors.add(new Issue(w, "Two sources share this id."));
+            var m = module(schema, c.module(), w, errors);
+            required(m, c.nameField(), w + ".nameField", errors);
+            optional(m, c.emailField(), w + ".emailField", errors);
+            optional(m, c.phoneField(), w + ".phoneField", errors);
+            optional(m, c.roleField(), w + ".roleField", errors);
+            // No locked() check: every contact value is text, so a masked field is simply shown masked.
+            path(schema, customerMeta, customerModule, c.module(), c.relatedList(), w, errors, warnings);
         }
 
         for (var entry : floor) {
@@ -140,6 +158,14 @@ public class ConfigValidator {
             return;
         }
         if (schema == null) return;
+        // What_Id points at whatever the activity is about (a company, a deal, ...), so it has no single lookup module.
+        if ("lookup:What_Id".equals(relatedList) && AutoMapper.WHAT_ID_MODULES.contains(module)) {
+            var m = schema.module(module);
+            if (m == null) return;
+            if (!m.has("What_Id")) errors.add(new Issue(w, "Lookup field What_Id is not in " + module + "."));
+            else if ("Contacts".equals(customerModule)) warnings.add(new Issue(w, "What_Id does not point at contacts; use Who_Id."));
+            return;
+        }
         if (relatedList.startsWith("lookup:")) {
             var name = relatedList.substring("lookup:".length());
             var m = schema.module(module);

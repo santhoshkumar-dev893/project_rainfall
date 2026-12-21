@@ -15,7 +15,8 @@ public record DraftView(long revision, String domain, double confidence, DomainP
     public record FieldView(String api, String label, String type, String lookupTo) {}
     public record RelatedListView(String api, String module) {}
     public record Candidate(String api, String label) {}
-    public record SourceView(String id, String kind, String module, String label, boolean enabled) {}
+    /** concept is the domain template's name for a holding (Loans, Policies, ...); null when it is generic. */
+    public record SourceView(String id, String kind, String module, String label, boolean enabled, String concept) {}
     public record PublishResult(long version, String publishedAt, String publishedBy) {}
     public record VersionView(long version, String publishedAt, String publishedBy, String note, String domain, boolean active) {}
     public record AuditView(String at, String actor, String action, String detail) {}

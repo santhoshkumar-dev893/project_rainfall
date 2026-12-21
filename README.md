@@ -11,7 +11,7 @@ Zoho CRM org (tenant = org ID)
   ├─ setup.html (admin)   POST /api/v1/tenants/{org}/setup/scan     -> proposed DomainPack + reasons
   │                       POST /api/v1/tenants/{org}/setup/approve  -> pack goes live
   └─ widget.html (users)  GET  /api/v1/tenants/{org}/ui-config      -> labels + panels from the pack
-                          GET  /api/v1/tenants/{org}/customers/{id}/360
+                          GET  /api/v1/tenants/{org}/customers/{id}/360   (id of an Account or a Contact record)
         ▼
 Spring Boot engine on Catalyst AppSail (backend)
   setup/   SchemaScanner -> DomainDetector -> AutoMapper -> DomainPack (PROPOSED)
@@ -19,6 +19,36 @@ Spring Boot engine on Catalyst AppSail (backend)
   engine/  Customer360Engine follows the APPROVED pack, masks on the server
   zoho/    CrmClient (records + metadata), server-side OAuth
 ```
+
+## Company or person view
+The scan proposes **Accounts** as the customer when records with an amount (loans, policies, deals) link to it,
+and **Contacts** otherwise. Modules that are not sales modules weigh more: if the loans or policies hang off
+Contacts and Accounts only has Deals and the like, Contacts stays. The admin can switch with
+`SET_CUSTOMER_MODULE`, which clears the header fields and re-points the scanned sources.
+
+For a company:
+- holdings come from the Account's related lists, or from a module's lookup to Accounts;
+- calls, meetings and tasks are queried by `What_Id` (COQL), cases by their Account lookup or related list;
+  activities attached only to a contact or a deal of the company are not included;
+- the header shows name, industry, segment, owner, phone and email, only when present;
+- the company's contacts are their own panel (the `contacts` array of the 360 JSON), with the same masking.
+
+## KPI tiles and charts
+
+The 360 response's `insights` holds a tile per holding source (records and the sum of its value field), a tile for
+policies or renewals falling due in 60 days, and up to three charts: amounts by source, records by status or type,
+and activity over the last 12 months. They are computed from rows already fetched, so they add no Zoho calls.
+Amounts are never added across sources or currencies, nothing is derived from a masked field, and a source that
+could not be read or was cut off is labelled instead of counted as zero. Restart the engine and publish again to
+get the panel on an existing setup.
+
+## Domain templates
+`setup/DomainTemplates.java` holds the banking (accounts, loans, cards, deposits, applications) and insurance
+(policies, claims, premiums, renewals) vocabularies. A module matches a concept by the words in its name and its
+fields' names and types, so custom module names work. A concept decides the order, whether the source starts
+switched on (applications and premiums start off) and which amount and reference fields to prefer. A weak or tied
+match leaves the module generic. The setup editor shows the match per source. A module needs a currency field to
+be a holding. Other domains have no templates.
 
 ## Security model
 - **Every API call needs a Zoho sign-in.** Inside CRM the widget calls the engine through the Zoho CRM
@@ -55,7 +85,7 @@ Environment variables. On Catalyst they go in `app-config.json` (see below), bec
 | C360_DEV_ORG | local `.env` only | your CRM org id |
 
 Run locally: fill `backend/.env` from `.env.example`, then `./run-local.sh` (dev mode) and
-`./scan.sh <ORG> <contactId>` to scan, approve and fetch one 360.
+`./scan.sh <ORG> <recordId>` to scan, approve and fetch one 360.
 
 ### Getting the refresh token (once)
 1. api-console.zoho.in -> Add Client -> Self Client.
@@ -99,8 +129,9 @@ never touched by a scan, an override or a discard.
 `GET /ui-config` also returns `configVersion`, the live version number.
 
 Override ops: `DISABLE_SOURCE`, `ENABLE_SOURCE`, `SET_FIELD` (role `nameField|valueField|statusField|typeField|refField|timeField|summaryField|kindField`),
-`SET_LABEL`, `SET_CUSTOMER_FIELD` (role `displayName|organisation|segment|email|phone`), `SET_CUSTOMER_MODULE`
-(clears the customer fields so they are picked again), `ADD_HOLDING`, `ADD_TIMELINE`, `ADD_MASK`, `REMOVE_MASK`.
+`SET_LABEL`, `SET_CUSTOMER_FIELD` (role `displayName|organisation|segment|email|phone|industry|owner`), `SET_CUSTOMER_MODULE`
+(clears the customer fields so they are picked again, and re-points the scanned sources at the new module), `ADD_HOLDING`, `ADD_TIMELINE`, `ADD_MASK`, `REMOVE_MASK`.
+The contacts source also takes `SET_FIELD` (role `nameField|emailField|phoneField|roleField`), `SET_LABEL` and enable or disable.
 A source id is `module|relatedList` (the related list may be `lookup:<Field>`). An override whose target is gone
 after a re-scan is kept and shown as a warning.
 
@@ -125,11 +156,11 @@ unique time + uuid keys.
 ## Widget
 1. `npm i -g zoho-extension-toolkit`, then `zet init` (Zoho CRM) and copy `widget/app/*` into the generated `app/` folder.
 2. Set `api-base` in `widget.html` to the AppSail URL.
-3. `zet run` to test locally, `zet pack` to build the zip, then upload it in CRM: Setup -> Developer Hub -> Widgets, and place it on the Contacts detail page.
+3. `zet run` to test locally, `zet pack` to build the zip, then upload it in CRM: Setup -> Developer Hub -> Widgets, and place it on the Accounts or Contacts detail page, matching the published customer module.
 
 ## Adding a new domain
 Nothing to code for a typical org: the scan maps it. To teach the detector a new domain, add its
-vocabulary to `DomainDetector.VOCAB` and its wording to `Layouts.WORDS`.
+vocabulary to `DomainDetector.VOCAB` and its wording to `Layouts.WORDS`; add concepts to `DomainTemplates`.
 
 ## Still to do
 - Store packs in Catalyst NoSQL instead of memory (they are lost on restart today).

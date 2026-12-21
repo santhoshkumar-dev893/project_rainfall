@@ -19,7 +19,7 @@
   <section class="c360-panel" id="previewPanel" hidden>
     <h3>Preview (read-only, from the draft)</h3>
     <form id="previewForm" class="c360-form">
-      <label for="previewId">Customer record id</label>
+      <label for="previewId">Record id</label>
       <input type="text" id="previewId" inputmode="numeric" autocomplete="off">
       <button type="submit" id="previewBtn" class="c360-btn">Preview</button>
     </form>
@@ -35,9 +35,13 @@
     var tenant, draft = null, versions = null;
     var addForm = { kind: "HOLDING", target: "", label: "", f1: "", f2: "" };
     var loadSeq = 0;   // loadDraft sequence: only the newest response may render
+    var versionsSeq = 0, auditSeq = 0;   // same for the two side lists: an older load that times out must not replace a newer one
+    var CALL_TIMEOUT_MS = 30000;
     var pending = 0;   // mutations queued or running; editing controls stay disabled while > 0
     var queue = Promise.resolve();   // every mutation runs through this chain, one at a time
     var busy = {};   // action name -> true while a call is running (double-click guard)
+    var held = "";   // warning about a write that may have been saved; it stays on screen until the next user action
+    var actions = 0;   // counts user actions, so a late follow-up never overwrites what a newer action shows
     const $ = (id) => document.getElementById(id);
     const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -52,6 +56,7 @@
       statusField: ["picklist", "text", "formula"],
       typeField: ["picklist", "text", "lookup"],
       refField: ["text", "number", "formula", "lookup", LONG_TEXT],
+      dateField: ["datetime", "date"],
       timeField: ["datetime", "date"],
       summaryField: ["text", "picklist", "lookup", "formula", LONG_TEXT],
       kindField: ["picklist", "text", LONG_TEXT],
@@ -59,41 +64,87 @@
       organisation: ["text", "lookup", "formula"],
       segment: ["picklist", "text"],
       email: ["email", "text"],
-      phone: ["phone", "text"]
+      phone: ["phone", "text"],
+      industry: ["picklist", "text"],
+      owner: ["ownerlookup", "userlookup", "lookup", "text"],
+      emailField: ["email", "text"],
+      phoneField: ["phone", "text"],
+      roleField: ["text", "picklist"]
     };
-    const HOLDING_ROLES = [["nameField", "Name"], ["valueField", "Value"], ["statusField", "Status"], ["typeField", "Type"], ["refField", "Reference"]];
+    const HOLDING_ROLES = [["nameField", "Name"], ["valueField", "Value"], ["statusField", "Status"], ["typeField", "Type"], ["refField", "Reference"], ["dateField", "Renewal date"]];
     const TIMELINE_ROLES = [["timeField", "Time"], ["summaryField", "Summary"], ["kindField", "Kind"]];
-    const CUSTOMER_ROLES = [["displayName", "Name"], ["organisation", "Organisation"], ["segment", "Segment"], ["email", "Email"], ["phone", "Phone"]];
+    const CONTACT_ROLES = [["nameField", "Name"], ["roleField", "Title"], ["emailField", "Email"], ["phoneField", "Phone"]];
+    const CUSTOMER_ROLES = [["displayName", "Name"], ["organisation", "Organisation"], ["industry", "Industry"], ["segment", "Segment"], ["owner", "Owner"], ["email", "Email"], ["phone", "Phone"]];
+    // Source kind -> its roles, its group in the pack and in validation paths, and its panel name.
+    const KINDS = {
+      HOLDING: { roles: HOLDING_ROLES, group: "holdings", panel: "Holdings" },
+      TIMELINE: { roles: TIMELINE_ROLES, group: "timeline", panel: "Timeline" },
+      CONTACTS: { roles: CONTACT_ROLES, group: "contacts", panel: "Contacts" }
+    };
+    const ACTIVITY_MODULES = ["Tasks", "Calls", "Events"];   // the modules that reach a company through What_Id
 
     // ---- Zoho connection -------------------------------------------------------------------------------------
     // Through the Zoho connection, so the engine can check that the caller is an administrator of this org.
     // Every mutation is a POST: PATCH and DELETE are unproven through the connection.
     // TO VERIFY on the live CRM: the exact shape of the connection's response (unwrapped below) and that a JSON
     // body is delivered with param_type 2 + parameters.
+    // Zoho SDK promises cannot be aborted and may never settle. The race stops the page waiting, and ignores a late answer.
+    function withTimeout(promise) {
+      let timer;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Zoho did not answer within ${CALL_TIMEOUT_MS / 1000} seconds`)), CALL_TIMEOUT_MS);
+      });
+      return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+    }
     async function call(path, method, payload) {
       if (!tenant) throw new Error("The CRM org id is not known yet. Reload the page.");
       const req = { url: `${API}/api/v1/tenants/${encodeURIComponent(tenant)}${path}`, method: method || "GET", param_type: 1 };
       if (payload !== undefined) { req.param_type = 2; req.parameters = payload; req.headers = { "Content-Type": "application/json" }; }
-      const res = await ZOHO.CRM.CONNECTION.invoke(CONNECTION, req);
+      const res = await withTimeout(ZOHO.CRM.CONNECTION.invoke(CONNECTION, req));
       let body = res && res.details ? (res.details.statusMessage !== undefined ? res.details.statusMessage : res.details) : res;
       if (typeof body === "string") { try { body = JSON.parse(body); } catch (e) { /* leave as text */ } }
       if (body && typeof body.status === "number" && body.status >= 400) {
         const e = new Error(body.detail || `Request failed: ${body.status}`);
         e.status = body.status; e.problem = body; throw e;
       }
+      // A gateway error page instead of JSON (for example a 504).
+      if (typeof body === "string" && body.trim().startsWith("<")) throw new Error("Unexpected response from the engine");
       return body;
     }
 
     // ---- small helpers ---------------------------------------------------------------------------------------
     function setStatus(msg, isError) {
       const el = $("status");
-      el.className = isError ? "c360-note error" : "c360-note";
-      el.textContent = msg || "";
+      el.className = isError || held ? "c360-note error" : "c360-note";
+      el.textContent = held ? `${held} ${msg || ""}` : msg || "";   // add to a held warning, never replace it
     }
+    function hold(msg) { held = ""; setStatus(msg, true); held = msg; }
+    function userAction() { actions++; held = ""; }
     // Shows a ProblemDetail's `detail`. A stale revision (409) tells the admin to reload.
     function fail(e, what) {
       if (e && e.status === 409) { setStatus(`${what}: the draft changed since you loaded it. Click "Reload draft", then repeat your change.`, true); return; }
       setStatus(`${what}: ${e && e.message ? e.message : "unknown error"}`, true);
+    }
+    // For calls that change something. Only a 4xx says the server refused; after anything else (no answer, a dropped
+    // connection, a 502 or 504) it may still have done it, so warn and show what it holds now.
+    async function failWrite(e, what) {
+      if (e && e.status >= 400 && e.status < 500) return fail(e, what);
+      const warning = `${what}: ${(e && e.message) || "no usable answer from Zoho"}. The change may still have been saved.`;
+      const at = actions;
+      hold(`${warning} Check the draft before trying again.`);
+      refreshSide();
+      const result = await loadDraft(true);
+      if (at !== actions || result === "superseded") return;
+      hold(`${warning} ${{
+        loaded: "The draft was reloaded. Check it before trying again.",
+        none: "There is no draft now. Check Versions before trying again.",
+        failed: "The draft couldn't be reloaded. Click \"Reload draft\" before trying again."
+      }[result]}`);
+    }
+    // Every successful write answers with a known key; anything else is not proof that it was saved.
+    function expect(body, key) {
+      if (!body || body[key] === undefined) throw new Error("Unexpected response from the engine");
+      return body;
     }
     // Runs fn once at a time per key and disables the matching button while it runs.
     async function guarded(key, btn, fn) {
@@ -136,6 +187,9 @@
       const sources = draft.sources || [];
       const holdingBy = {}; (p.holdings || []).forEach((h) => { holdingBy[srcId(h)] = h; });
       const timelineBy = {}; (p.timeline || []).forEach((t) => { timelineBy[srcId(t)] = t; });
+      const contactsBy = {}; (p.contacts || []).forEach((c) => { contactsBy[srcId(c)] = c; });
+      // Only the banking and insurance templates match concepts.
+      const templated = p.domain === "banking" || p.domain === "insurance";
       const v = draft.validation || {};
       const cust = (p.customer && p.customer.fields) || {};
       const custModule = p.customer && p.customer.module;
@@ -146,12 +200,12 @@
         <dl><dt>Domain</dt><dd>${esc(p.domain)} (confidence ${Math.round((Number(p.confidence) || 0) * 100)}%)</dd></dl>
         <ul class="timeline">${evidence}</ul></section>`;
 
-      // Customer module and field mapping. Switching module clears the mapping on the engine side.
+      // Customer module and field mapping. Switching module clears the mapping and re-points the sources on the engine side.
       html += `<section class="c360-panel"><h3>Customer</h3><div class="c360-form">
         <label for="custModule">Customer module</label>
         ${select(`id="custModule" data-act="custmodule"`, candidates.map((c) => ({ value: c.api, text: c.label || c.api })), custModule || "", custModule ? "" : "Choose a module")}
         ${errorsAt("customer.module")}
-        ${custModule && custModule !== "Contacts" ? `<p class="c360-note">Timeline sources that use Who_Id apply to Contacts only. They may not show for ${esc(custModule)}.</p>` : ""}
+        ${custModule && custModule !== "Contacts" ? `<p class="c360-note">Who_Id applies to Contacts only; calls, meetings and tasks reach ${esc(custModule)} through What_Id.</p>` : ""}
         <table class="c360-grid"><tbody>${CUSTOMER_ROLES.map(([role, title]) => {
           const cur = cust[role] || "";
           return `<tr><th scope="row"><label for="cf-${esc(role)}">${esc(title)}</label></th><td>
@@ -160,10 +214,9 @@
 
       // Sources
       const rows = sources.map((s) => {
-        const isH = s.kind === "HOLDING";
-        const entry = isH ? holdingBy[s.id] : timelineBy[s.id];
-        const roles = isH ? HOLDING_ROLES : TIMELINE_ROLES;
-        const group = isH ? "holdings" : "timeline";
+        const { roles, group, panel } = KINDS[s.kind] || KINDS.TIMELINE;
+        const entry = { HOLDING: holdingBy, TIMELINE: timelineBy, CONTACTS: contactsBy }[s.kind][s.id];
+        const concept = s.kind === "HOLDING" && templated ? `<br><small>${s.concept ? `Matched: ${esc(s.concept)}` : "Not matched (generic)"}</small>` : "";
         const selects = roles.map(([role, title]) => {
           const cur = (entry && entry[role]) || "";
           const where = `${group}[${s.id}].${role}`;
@@ -173,7 +226,7 @@
         }).join("");
         return `<tr><td><input type="checkbox" id="en-${esc(s.id)}" data-act="toggle" data-source="${esc(s.id)}"${s.enabled ? " checked" : ""}>
             <label for="en-${esc(s.id)}">${s.enabled ? "On" : "Off"}</label></td>
-          <td>${isH ? "Holdings" : "Timeline"}<br><small>${esc(s.module)}</small></td>
+          <td>${panel}<br><small>${esc(s.module)}</small>${concept}</td>
           <td><label for="lb-${esc(s.id)}">Label</label>
             <input type="text" id="lb-${esc(s.id)}" data-act="label" data-source="${esc(s.id)}" value="${esc(s.label)}"></td>
           <td>${selects}${errorsAt(`${group}[${s.id}]`)}</td></tr>`;
@@ -240,7 +293,8 @@
       const targets = [];
       for (const rl of (draft.schema && draft.schema.customerRelatedLists) || []) targets.push({ module: rl.module, relatedList: rl.api, text: `${rl.module} (related list ${rl.api})` });
       for (const m of modules()) for (const f of m.fields || []) {
-        if (f.type === "lookup" && f.lookupTo && f.lookupTo === custModule) targets.push({ module: m.api, relatedList: "lookup:" + f.api, text: `${m.label || m.api} (lookup ${f.api})` });
+        const viaWhatId = f.api === "What_Id" && custModule && custModule !== "Contacts" && ACTIVITY_MODULES.indexOf(m.api) >= 0;
+        if (viaWhatId || (f.type === "lookup" && f.lookupTo && f.lookupTo === custModule)) targets.push({ module: m.api, relatedList: "lookup:" + f.api, text: `${m.label || m.api} (lookup ${f.api})` });
       }
       const free = targets.filter((t) => !have.has(`${t.module}|${t.relatedList}`));
       const isH = addForm.kind === "HOLDING";
@@ -260,38 +314,46 @@
     }
 
     // ---- loading ---------------------------------------------------------------------------------------------
+    // Resolves to "loaded", "none" (there is no draft), "superseded" (a newer load or save owns the screen) or "failed".
     async function loadDraft(quiet) {
       const seq = ++loadSeq;
+      let result = "loaded";
       try {
         const d = await call("/setup/draft");
-        if (seq !== loadSeq) return;   // a newer load or a saved change superseded this response
+        if (seq !== loadSeq) return "superseded";   // a newer load or a saved change superseded this response
         if (!d || typeof d !== "object") throw new Error("Unexpected response from the engine");
         draft = d;
         if (!quiet) setStatus("Draft loaded.");
       } catch (e) {
-        if (seq !== loadSeq) return;
+        if (seq !== loadSeq) return "superseded";
         draft = null;
-        if (e.status === 409) setStatus("There is no draft yet. Click \"Scan my CRM\" to create one.");
-        else fail(e, "Couldn't load the draft");
+        if (e.status === 409) { result = "none"; setStatus("There is no draft yet. Click \"Scan my CRM\" to create one."); }
+        else { result = "failed"; fail(e, "Couldn't load the draft"); }
       }
       render();
+      return result;
     }
     async function loadVersions() {
+      const seq = ++versionsSeq;
       try {
-        versions = await call("/setup/versions");
+        const loaded = await call("/setup/versions");
+        if (seq !== versionsSeq) return;
+        versions = loaded;
         const list = Array.isArray(versions) ? versions : [];
         $("versions").innerHTML = list.length ? `<table class="c360-grid"><thead><tr><th>Version</th><th>Published</th><th>By</th><th>Domain</th><th>Note</th><th></th></tr></thead><tbody>${
           list.map((r) => `<tr><td>${esc(r.version)}${r.active ? " (active)" : ""}</td><td>${esc(whenText(r.publishedAt))}</td><td>${esc(r.publishedBy)}</td><td>${esc(r.domain)}</td><td>${esc(r.note)}</td>
             <td>${r.active ? "" : `<button type="button" class="c360-btn" data-act="activate" data-version="${esc(r.version)}" aria-label="Activate version ${esc(r.version)} (roll back to it)">Activate</button>`}</td></tr>`).join("")}</tbody></table>`
           : `<p class="empty">Nothing has been published yet.</p>`;
-      } catch (e) { $("versions").innerHTML = `<p class="error" role="alert">Couldn't load versions: ${esc(e.message)}</p>`; }
+      } catch (e) { if (seq === versionsSeq) $("versions").innerHTML = `<p class="error" role="alert">Couldn't load versions: ${esc(e.message)}</p>`; }
     }
     async function loadAudit() {
+      const seq = ++auditSeq;
       try {
         const list = await call("/setup/audit?limit=50");
+        if (seq !== auditSeq) return;
         $("audit").innerHTML = Array.isArray(list) && list.length ? `<ul class="timeline">${list.map((a) =>
           `<li><span class="chip">${esc(a.action)}</span> ${esc(a.detail)}<time>${esc(whenText(a.at))} · ${esc(a.actor)}</time></li>`).join("")}</ul>` : `<p class="empty">No changes recorded yet.</p>`;
-      } catch (e) { $("audit").innerHTML = `<p class="error" role="alert">Couldn't load the audit list: ${esc(e.message)}</p>`; }
+      } catch (e) { if (seq === auditSeq) $("audit").innerHTML = `<p class="error" role="alert">Couldn't load the audit list: ${esc(e.message)}</p>`; }
     }
     const refreshSide = () => Promise.all([loadVersions(), loadAudit()]);
 
@@ -302,25 +364,32 @@
       return enqueue(async () => {
         if (!draft) return;
         try {
-          draft = await call("/setup/draft/overrides", "POST", { revision: draft.revision, ops: ops });
+          draft = expect(await call("/setup/draft/overrides", "POST", { revision: draft.revision, ops: ops }), "revision");
           loadSeq++;   // an older GET still in flight must not overwrite this newer draft
           setStatus(okMsg || "Change saved to the draft.");
           render();
           loadAudit();
-        } catch (e) { fail(e, "Couldn't save the change"); render(); }
+        } catch (e) { await failWrite(e, "Couldn't save the change"); render(); }
       });
     }
 
-    $("scan").onclick = (ev) => guarded("scan", ev.currentTarget, async () => {
+    $("scan").onclick = (ev) => { userAction(); return guarded("scan", ev.currentTarget, async () => {
       setStatus("Scanning your CRM…");
-      try { await call("/setup/scan", "POST"); await loadDraft(true); setStatus("Scan finished. Review the draft below."); loadAudit(); }
-      catch (e) { fail(e, "Scan failed"); }
-    });
-    $("reload").onclick = (ev) => guarded("reload", ev.currentTarget, () => loadDraft());
+      try {
+        expect(await call("/setup/scan", "POST"), "tenantId");
+        const result = await loadDraft(true);
+        if (result === "loaded") setStatus("Scan finished. Review the draft below.");
+        else if (result === "none") setStatus("Scan finished, but there is no draft to show. Click \"Reload draft\" to check again.", true);
+        else if (result === "failed") setStatus("Scan finished, but the draft couldn't be loaded. Click \"Reload draft\".", true);
+        loadAudit();
+      } catch (e) { await failWrite(e, "Scan failed"); }
+    }); };
+    $("reload").onclick = (ev) => { userAction(); return guarded("reload", ev.currentTarget, () => loadDraft()); };
 
     $("draft").addEventListener("change", (ev) => {
       const t = ev.target, act = t.dataset && t.dataset.act;
       if (!act) return;
+      userAction();
       if (act === "toggle") return mutate([{ op: t.checked ? "ENABLE_SOURCE" : "DISABLE_SOURCE", sourceId: t.dataset.source }]);
       if (act === "setfield") { mutate([{ op: "SET_FIELD", sourceId: t.dataset.source, role: t.dataset.role, field: t.value }]); return; }   // "" = Not mapped
       if (act === "label") { const label = t.value.trim(); if (label) mutate([{ op: "SET_LABEL", sourceId: t.dataset.source, label: label }]); return; }
@@ -338,6 +407,7 @@
     $("draft").addEventListener("click", (ev) => {
       const btn = ev.target.closest("button[data-act]");
       if (!btn) return;
+      userAction();
       const act = btn.dataset.act;
       if (act === "rmmask") return guarded("mask", btn, () => mutate([{ op: "REMOVE_MASK", field: btn.dataset.field }], "Field is no longer hidden."));
       if (act === "addmask") {
@@ -365,29 +435,30 @@
         if (!draft) return;
         const note = ($("note") && $("note").value || "").trim();
         try {
-          const r = await call("/setup/draft/publish", "POST", { revision: draft.revision, note: note });
-          setStatus(`Published as version ${r && r.version}.`);
+          const r = expect(await call("/setup/draft/publish", "POST", { revision: draft.revision, note: note }), "version");
+          setStatus(`Published as version ${r.version}.`);
           await Promise.all([loadDraft(true), refreshSide()]);
         } catch (e) {
-          if (e.status === 422 && e.problem && e.problem.validation) { draft.validation = e.problem.validation; render(); }
-          fail(e, "Couldn't publish");
+          if (e && e.status === 422 && e.problem && e.problem.validation) { draft.validation = e.problem.validation; render(); }
+          await failWrite(e, "Couldn't publish");
         }
       });
       if (act === "discard") return guarded("discard", btn, async () => {
         try { await queue; await call("/setup/draft/discard", "POST"); loadSeq++; draft = null; render(); setStatus("Draft discarded. Scan again to start a new one."); loadAudit(); }
-        catch (e) { fail(e, "Couldn't discard the draft"); }
+        catch (e) { await failWrite(e, "Couldn't discard the draft"); }
       });
     });
 
     $("versions").addEventListener("click", (ev) => {
       const btn = ev.target.closest("button[data-act=activate]");
       if (!btn) return;
+      userAction();
       guarded("activate", btn, async () => {
         try {
-          const r = await call(`/setup/versions/${encodeURIComponent(btn.dataset.version)}/activate`, "POST");
-          setStatus(`Version ${r && r.version} is now live.`);
+          const r = expect(await call(`/setup/versions/${encodeURIComponent(btn.dataset.version)}/activate`, "POST"), "version");
+          setStatus(`Version ${r.version} is now live.`);
           await Promise.all([refreshSide(), loadDraft(true)]);
-        } catch (e) { fail(e, `Couldn't activate version ${btn.dataset.version}`); }
+        } catch (e) { await failWrite(e, `Couldn't activate version ${btn.dataset.version}`); }
       });
     });
 
@@ -397,7 +468,7 @@
       ev.preventDefault();
       const id = $("previewId").value.trim();
       const msg = $("previewMsg");
-      if (!/^\d{1,25}$/.test(id)) { msg.textContent = "Enter the numeric record id of a customer."; return; }
+      if (!/^\d{1,25}$/.test(id)) { msg.textContent = "Enter the numeric id of a record."; return; }
       if (!draft || !draft.pack || !draft.pack.layout) { msg.textContent = "There is no draft layout to preview."; return; }
       msg.textContent = "";
       const el = $("previewEl");
@@ -412,7 +483,7 @@
 
     ZOHO.embeddedApp.on("PageLoad", async function () {
       try {
-        const org = await ZOHO.CRM.CONFIG.getOrgInfo();
+        const org = await withTimeout(ZOHO.CRM.CONFIG.getOrgInfo());
         const info = org && org.org && org.org[0];
         tenant = info && info.id != null ? String(info.id) : "";
       } catch (e) { tenant = ""; }

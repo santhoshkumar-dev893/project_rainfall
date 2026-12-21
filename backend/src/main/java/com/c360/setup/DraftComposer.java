@@ -2,6 +2,7 @@ package com.c360.setup;
 
 import com.c360.pack.ConfigOp;
 import com.c360.pack.DomainPack;
+import com.c360.pack.DomainPack.ContactSource;
 import com.c360.pack.DomainPack.CustomerSource;
 import com.c360.pack.DomainPack.HoldingSource;
 import com.c360.pack.DomainPack.TimelineSource;
@@ -23,32 +24,38 @@ import java.util.TreeSet;
 final class DraftComposer {
     private DraftComposer() {}
 
-    /** One holding or timeline source, with its id and whether it is switched on. */
-    record Source(String id, String kind, String module, String label, boolean enabled) {}
+    /** One holding, timeline or contacts source, with its id, whether it is switched on and its template concept. */
+    record Source(String id, String kind, String module, String label, boolean enabled, String concept) {}
 
     /**
-     * floor is the "Module.Field" masks no override can remove. errors are the overrides that tried to: the
+     * floor is the "Module.Field" masks no override can remove (including the published ones). errors are the overrides that tried to: the
      * field stays masked in pack, and the error keeps the draft from being published.
      */
     record Effective(DomainPack pack, List<Source> sources, Set<String> floor, List<Issue> warnings, List<Issue> errors) {}
 
-    private static final List<String> HOLDING_ROLES = List.of("nameField", "valueField", "statusField", "typeField", "refField");
+    private static final List<String> HOLDING_ROLES = List.of("nameField", "valueField", "statusField", "typeField", "refField", "dateField");
     private static final List<String> TIMELINE_ROLES = List.of("timeField", "summaryField", "kindField");
-    private static final Set<String> CUSTOMER_ROLES = Set.of("displayName", "organisation", "segment", "email", "phone");
+    private static final List<String> CONTACT_ROLES = List.of("nameField", "emailField", "phoneField", "roleField");
+    private static final Set<String> CUSTOMER_ROLES = Set.of("displayName", "organisation", "segment", "email", "phone", "industry", "owner");
     private static final String HOLDING = "HOLDING";
     private static final String TIMELINE = "TIMELINE";
+    private static final String CONTACTS = "CONTACTS";
 
     private static final class Src {
         final String kind;
         boolean enabled = true;
+        boolean generated;   // came from the scan, not added by the admin
         final Map<String, String> a = new LinkedHashMap<>();
         Src(String kind) { this.kind = kind; }
         String id() { return a.get("module") + "|" + a.get("relatedList"); }
-        boolean supports(String role) { return (HOLDING.equals(kind) ? HOLDING_ROLES : TIMELINE_ROLES).contains(role); }
+        boolean supports(String role) {
+            return (HOLDING.equals(kind) ? HOLDING_ROLES : CONTACTS.equals(kind) ? CONTACT_ROLES : TIMELINE_ROLES).contains(role);
+        }
     }
 
     private static final class State {
         String customerModule;
+        String domain;
         final Map<String, String> customerFields = new LinkedHashMap<>();
         final List<Src> sources = new ArrayList<>();
         final List<ConfigOp> maskOps = new ArrayList<>();
@@ -56,24 +63,27 @@ final class DraftComposer {
 
     /** Ops at index strictFrom or later throw IllegalArgumentException when they cannot apply. */
     static Effective compose(DomainPack generated, OrgSchema schema, List<ConfigOp> ops, int strictFrom) {
+        return compose(generated, schema, ops, strictFrom, Set.of());
+    }
+
+    /**
+     * published is the masks of the live version. They join the floor, so a new draft or a re-scan can never show
+     * one of those fields in clear, and what the preview shows is what publishing would make live.
+     */
+    static Effective compose(DomainPack generated, OrgSchema schema, List<ConfigOp> ops, int strictFrom, Set<String> published) {
         var st = new State();
         if (generated.customer() != null) {
             st.customerModule = generated.customer().module();
             if (generated.customer().fields() != null) st.customerFields.putAll(generated.customer().fields());
         }
+        st.domain = generated.domain();
         for (var h : generated.holdings() == null ? List.<HoldingSource>of() : generated.holdings()) {
-            var s = new Src(HOLDING);
-            s.a.put("module", h.module()); s.a.put("relatedList", h.relatedList()); s.a.put("label", h.label());
-            s.a.put("nameField", h.nameField()); s.a.put("valueField", h.valueField()); s.a.put("statusField", h.statusField());
-            s.a.put("typeField", h.typeField()); s.a.put("refField", h.refField());
-            st.sources.add(s);
+            st.sources.add(source(h));
         }
         for (var t : generated.timeline() == null ? List.<TimelineSource>of() : generated.timeline()) {
-            var s = new Src(TIMELINE);
-            s.a.put("module", t.module()); s.a.put("relatedList", t.relatedList()); s.a.put("channel", t.channel());
-            s.a.put("timeField", t.timeField()); s.a.put("summaryField", t.summaryField()); s.a.put("kindField", t.kindField());
-            st.sources.add(s);
+            st.sources.add(source(t));
         }
+        generated.contacts().forEach(c -> st.sources.add(source(c)));
 
         var warnings = new ArrayList<Issue>();
         for (int i = 0; i < ops.size(); i++) {
@@ -86,21 +96,25 @@ final class DraftComposer {
         // Masks last, so the floor follows the customer module and holdings the overrides settled on.
         var modules = new ArrayList<String>();
         if (st.customerModule != null) modules.add(st.customerModule);
-        st.sources.stream().filter(s -> s.enabled && HOLDING.equals(s.kind)).forEach(s -> modules.add(s.a.get("module")));
+        st.sources.stream().filter(s -> s.enabled && !TIMELINE.equals(s.kind)).forEach(s -> modules.add(s.a.get("module")));
         var floor = new TreeSet<String>();
         if (generated.maskedFields() != null) floor.addAll(generated.maskedFields());
         floor.addAll(typedFloor(schema, modules));
+        floor.addAll(published);
         var masks = new TreeSet<>(floor);
         st.sources.stream().filter(s -> s.enabled && HOLDING.equals(s.kind) && s.a.get("refField") != null)
                 .forEach(s -> masks.add(s.a.get("module") + "." + s.a.get("refField")));
         var errors = new ArrayList<Issue>();
-        for (var op : st.maskOps) {
+        // Only the last mask override of a field counts: a removal the admin later took back is not an attempt.
+        var lastMaskOp = new LinkedHashMap<String, ConfigOp>();
+        st.maskOps.forEach(op -> lastMaskOp.put(op.field(), op));
+        for (var op : lastMaskOp.values()) {
             if ("ADD_MASK".equals(op.op())) {
                 masks.add(op.field());
             } else if (floor.contains(op.field())) {
                 // A floor mask stays in the effective draft, so the preview and the engine never show it in clear.
                 var issue = new Issue("maskedFields[" + op.field() + "]", op.field() + " must stay masked.");
-                if (!errors.contains(issue)) errors.add(issue);
+                errors.add(issue);
             } else {
                 masks.remove(op.field());
             }
@@ -108,15 +122,23 @@ final class DraftComposer {
 
         var holdings = new ArrayList<HoldingSource>();
         var timeline = new ArrayList<TimelineSource>();
+        var contacts = new ArrayList<ContactSource>();
         var sources = new ArrayList<Source>();
         for (var s : st.sources) {
             var a = s.a;
             if (HOLDING.equals(s.kind)) {
-                sources.add(new Source(s.id(), s.kind, a.get("module"), a.get("label"), s.enabled));
+                sources.add(new Source(s.id(), s.kind, a.get("module"), a.get("label"), s.enabled, a.get("concept")));
                 if (s.enabled) holdings.add(new HoldingSource(a.get("module"), a.get("relatedList"), a.get("label"), a.get("nameField"),
-                        a.get("valueField"), a.get("statusField"), a.get("typeField"), a.get("refField")));
+                        a.get("valueField"), a.get("statusField"), a.get("typeField"), a.get("refField"), a.get("concept"), null,
+                        // Not editable: it follows from the module, so an added source cannot skip the currency check.
+                        schema == null ? a.get("currencyField") : AutoMapper.currencyField(schema.module(a.get("module"))),
+                        a.get("dateField")));
+            } else if (CONTACTS.equals(s.kind)) {
+                sources.add(new Source(s.id(), s.kind, a.get("module"), a.get("label"), s.enabled, null));
+                if (s.enabled) contacts.add(new ContactSource(a.get("module"), a.get("relatedList"), a.get("label"), a.get("nameField"),
+                        a.get("emailField"), a.get("phoneField"), a.get("roleField")));
             } else {
-                sources.add(new Source(s.id(), s.kind, a.get("module"), a.get("channel"), s.enabled));
+                sources.add(new Source(s.id(), s.kind, a.get("module"), a.get("channel"), s.enabled, null));
                 if (s.enabled) timeline.add(new TimelineSource(a.get("module"), a.get("relatedList"), a.get("channel"),
                         a.get("timeField"), a.get("summaryField"), a.get("kindField")));
             }
@@ -125,8 +147,61 @@ final class DraftComposer {
                 : new CustomerSource(st.customerModule, Collections.unmodifiableMap(new LinkedHashMap<>(st.customerFields)));
         var pack = new DomainPack(generated.tenantId(), generated.domain(), generated.confidence(), DomainPack.Status.PROPOSED,
                 customer, List.copyOf(holdings), List.copyOf(timeline), Collections.unmodifiableSet(masks),
-                Layouts.forDomain(generated.domain(), holdings), generated.evidence());
+                Layouts.forDomain(generated.domain(), holdings, st.customerModule, contacts), generated.evidence(),
+                List.copyOf(contacts));
         return new Effective(pack, List.copyOf(sources), Collections.unmodifiableSet(floor), List.copyOf(warnings), List.copyOf(errors));
+    }
+
+    private static Src source(HoldingSource h) {
+        var s = new Src(HOLDING);
+        s.generated = true;
+        s.enabled = DomainTemplates.onByDefault(h.concept()) && !Boolean.TRUE.equals(h.startsOff());
+        s.a.put("module", h.module()); s.a.put("relatedList", h.relatedList()); s.a.put("label", h.label());
+        s.a.put("nameField", h.nameField()); s.a.put("valueField", h.valueField()); s.a.put("statusField", h.statusField());
+        s.a.put("typeField", h.typeField()); s.a.put("refField", h.refField()); s.a.put("concept", h.concept());
+        s.a.put("currencyField", h.currencyField()); s.a.put("dateField", h.dateField());
+        return s;
+    }
+
+    private static Src source(TimelineSource t) {
+        var s = new Src(TIMELINE);
+        s.generated = true;
+        s.a.put("module", t.module()); s.a.put("relatedList", t.relatedList()); s.a.put("channel", t.channel());
+        s.a.put("timeField", t.timeField()); s.a.put("summaryField", t.summaryField()); s.a.put("kindField", t.kindField());
+        return s;
+    }
+
+    private static Src source(ContactSource c) {
+        var s = new Src(CONTACTS);
+        s.generated = true;
+        s.a.put("module", c.module()); s.a.put("relatedList", c.relatedList()); s.a.put("label", c.label());
+        s.a.put("nameField", c.nameField()); s.a.put("emailField", c.emailField()); s.a.put("phoneField", c.phoneField());
+        s.a.put("roleField", c.roleField());
+        return s;
+    }
+
+    /**
+     * After a customer module change, points the scanned sources at the new module and adds the ones only it has,
+     * keeping what the admin edited. A source with no way to the new module stays, and the validator warns about it.
+     * Sources the admin added are left alone.
+     */
+    private static void repath(State st, OrgSchema schema) {
+        var customer = schema.module(st.customerModule);
+        var fresh = AutoMapper.sources(schema, customer, st.domain);
+        var found = new ArrayList<Src>();
+        fresh.holdings().forEach(h -> found.add(source(h)));
+        fresh.timeline().forEach(t -> found.add(source(t)));
+        fresh.contacts().forEach(c -> found.add(source(c)));
+        // A person has no related contacts.
+        st.sources.removeIf(s -> CONTACTS.equals(s.kind) && fresh.contacts().isEmpty());
+        for (var f : found) {
+            var same = st.sources.stream()
+                    .filter(s -> s.generated && s.kind.equals(f.kind) && s.a.get("module").equals(f.a.get("module")))
+                    .findFirst().orElse(null);
+            if (!find(st, f.id()).isEmpty()) continue;
+            if (same != null) same.a.put("relatedList", f.a.get("relatedList"));
+            else st.sources.add(f);
+        }
     }
 
     /** Fields of these modules the scan always masks: email and phone typed, masked in Zoho, or named like an identifier. */
@@ -160,7 +235,7 @@ final class DraftComposer {
                 usable.forEach(s -> s.a.put(op.role(), blank(op.field())));
             }
             case "SET_LABEL" -> {
-                var hits = find(st, op.sourceId()).stream().filter(s -> HOLDING.equals(s.kind)).toList();
+                var hits = find(st, op.sourceId()).stream().filter(s -> !TIMELINE.equals(s.kind)).toList();
                 if (hits.isEmpty()) return "no holding " + op.sourceId();
                 if (op.label() == null || op.label().isBlank()) return "label is required";
                 hits.forEach(s -> s.a.put("label", op.label()));
@@ -172,8 +247,10 @@ final class DraftComposer {
             case "SET_CUSTOMER_MODULE" -> {
                 if (blank(op.module()) == null) return "module is required";
                 if (schema != null && schema.module(op.module()) == null) return "module " + op.module() + " is not in the latest scan";
+                boolean changed = !op.module().equals(st.customerModule);
                 st.customerModule = op.module();
                 st.customerFields.clear();   // the admin picks the fields again for the new module
+                if (changed && schema != null) repath(st, schema);
             }
             case "ADD_HOLDING", "ADD_TIMELINE" -> {
                 var holding = "ADD_HOLDING".equals(kind);

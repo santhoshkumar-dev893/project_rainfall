@@ -3,9 +3,13 @@ package com.c360;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.c360.config.ZohoProperties;
+import com.c360.pack.ConfigOp;
+import com.c360.pack.InMemoryPackStore;
 import com.c360.security.ApiAccessException;
 import com.c360.security.Caller;
 import com.c360.security.CallerVerifier;
+import com.c360.setup.AutoMapper;
+import com.c360.setup.SchemaScanner;
 import com.c360.setup.SetupService;
 import com.c360.zoho.CrmClient;
 import com.c360.zoho.CrmClients;
@@ -14,6 +18,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -26,7 +31,8 @@ import org.springframework.web.client.RestClient;
 import tools.jackson.databind.json.JsonMapper;
 
 /** POST /setup/draft/preview: an admin sees the draft rendered for one real customer before publishing it. */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+// A short scan cooldown, so one test can discard a draft and scan the same org again.
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "c360.scan-cooldown-seconds=1")
 class PreviewApiTest {
     @LocalServerPort int port;
     @Autowired SetupService setup;
@@ -39,6 +45,7 @@ class PreviewApiTest {
             return token -> switch (token) {
                 case "admin-prev" -> new Caller("orgprev", "u1", true, token);
                 case "user-prev" -> new Caller("orgprev", "u2", false, token);
+                case "admin-prevmask" -> new Caller("orgprevmask", "u4", true, token);
                 case "admin-prevempty" -> new Caller("orgprevempty", "u3", true, token);
                 default -> throw ApiAccessException.unauthorized("Your Zoho sign-in could not be verified.");
             };
@@ -114,5 +121,51 @@ class PreviewApiTest {
         var r = post("/orgprev/setup/draft/preview", "admin-prev", "{\"customerId\":\"101\"}");
         assertThat(r.statusCode()).as(r.body()).isEqualTo(200);
         assertThat(json.readTree(r.body()).get("profile").get("email").asText()).isEqualTo("a***@example.com");
+    }
+
+    /** A published mask must hold in the preview and the draft view, even after a discard and a new scan. */
+    @Test
+    void previewKeepsPublishedMasksAfterDiscardAndRescan() throws Exception {
+        var path = "/orgprevmask/setup/";
+        var customer = "{\"customerId\":\"101\"}";
+        setup.scan("orgprevmask", SetupConfigTest.bank());
+        var masked = setup.overrides("orgprevmask", setup.draftView("orgprevmask").revision(),
+                List.of(ConfigOp.addMask("Contacts.Full_Name")), "u4");
+        setup.publish("orgprevmask", masked.revision(), "v1", "u4");
+        setup.discard("orgprevmask", "u4");
+        Thread.sleep(1_100);   // past the scan cooldown
+        assertThat(post(path + "scan", "admin-prevmask", "").statusCode()).isEqualTo(200);
+
+        var preview = post(path + "draft/preview", "admin-prevmask", customer);
+        assertThat(preview.statusCode()).as(preview.body()).isEqualTo(200);
+        assertThat(json.readTree(preview.body()).get("profile").get("displayName").asText()).isEqualTo("****aRao");
+        var view = setup.draftView("orgprevmask");
+        assertThat(view.pack().maskedFields()).contains("Contacts.Full_Name");
+        assertThat(view.maskFloor()).contains("Contacts.Full_Name");
+
+        // Removing it on the new draft neither unmasks the preview nor publishes.
+        var removed = setup.overrides("orgprevmask", view.revision(), List.of(ConfigOp.removeMask("Contacts.Full_Name")), "u4");
+        assertThat(removed.pack().maskedFields()).contains("Contacts.Full_Name");
+        var again = post(path + "draft/preview", "admin-prevmask", customer);
+        assertThat(json.readTree(again.body()).get("profile").get("displayName").asText()).isEqualTo("****aRao");
+        assertThat(post(path + "draft/publish", "admin-prevmask", "{\"revision\":" + removed.revision() + "}").statusCode()).isEqualTo(422);
+        assertThat(setup.liveVersion("orgprevmask")).isEqualTo(1L);
+    }
+
+    /** A new draft that never mentions a published mask still publishes, and the new version keeps the mask. */
+    @Test
+    void publishingARescannedDraftKeepsThePublishedMasks() {
+        var store = new InMemoryPackStore();
+        var svc = new SetupService(new SchemaScanner(), new AutoMapper(), store, EngineTest.PROPS);
+        svc.scan("bank1", SetupConfigTest.bank());
+        var masked = svc.overrides("bank1", svc.draftView("bank1").revision(), List.of(ConfigOp.addMask("Loans.EMI")), "u1");
+        svc.publish("bank1", masked.revision(), "v1", "u1");
+        svc.discard("bank1", "u1");
+        var schema = new SchemaScanner().scan(SetupConfigTest.bank());
+        store.config().saveGenerated("bank1", new AutoMapper().propose("bank1", schema), schema);   // a re-scan, without the cooldown
+
+        svc.publish("bank1", svc.draftView("bank1").revision(), "v2", "u1");
+        assertThat(svc.liveVersion("bank1")).isEqualTo(2L);
+        assertThat(store.find("bank1").orElseThrow().maskedFields()).contains("Loans.EMI");
     }
 }

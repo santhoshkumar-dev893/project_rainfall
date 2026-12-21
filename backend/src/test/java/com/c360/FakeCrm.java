@@ -46,6 +46,7 @@ class FakeCrm implements CrmClient {
     final Map<String, RuntimeException> failing = new HashMap<>();
     final Map<String, Long> delays = new HashMap<>();
     final java.util.Set<String> truncated = new java.util.HashSet<>();
+    final List<String> requested = new java.util.concurrent.CopyOnWriteArrayList<>();
     final List<String> orderBys = new java.util.concurrent.CopyOnWriteArrayList<>();
     final java.util.concurrent.atomic.AtomicInteger inFlight = new java.util.concurrent.atomic.AtomicInteger();
     final java.util.concurrent.atomic.AtomicInteger maxInFlight = new java.util.concurrent.atomic.AtomicInteger();
@@ -71,6 +72,7 @@ class FakeCrm implements CrmClient {
     }
     @Override public RowPage byLookupPage(String module, String field, String id, String f, int limit, String orderByDesc) {
         orderBys.add(module + ":" + orderByDesc);
+        requested.add(f);
         return serve(module + "?" + field + "=" + id);
     }
 

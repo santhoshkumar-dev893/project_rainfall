@@ -15,7 +15,7 @@
     return esc(v);
   };
   const get = (obj, path) => path.split(".").reduce((o, k) => (o == null ? o : o[k]), obj);
-  const FIELD_LABELS = { displayName: "Name", organisation: "Organisation", segment: "Segment", email: "Email", phone: "Phone" };
+  const FIELD_LABELS = { displayName: "Name", organisation: "Organisation", segment: "Segment", email: "Email", phone: "Phone", industry: "Industry", owner: "Owner" };
 
   function section(title, inner, partial) {
     const el = document.createElement("section");
@@ -49,16 +49,109 @@
     return (st.problem ? "" : `<p class="empty">${esc(emptyText)}</p>`) + st.notes;
   }
 
+  // ---- KPI tiles and charts. The engine computes them; a state other than OK is said in words, never as a zero.
+  const STATE_TEXT = {
+    NO_DATA: "No data",
+    NOT_PERMITTED: "No access",
+    FAILED: "Couldn't load",
+    HIDDEN: "Hidden (masked field)",
+    MIXED_CURRENCY: "Several currencies, not added",
+    NOT_ENOUGH: "Not enough data to chart",
+  };
+  const list = (v) => (Array.isArray(v) ? v : []);
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+  const notes = (n) => list(n).map((t) => `<p class="c360-hint">${esc(t)}</p>`).join("");
+  const partialBadge = (p) => (p ? ` <span class="c360-badge">partial</span>` : "");
+  const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  // "2026-03" -> "Mar 2026"; anything else is shown as it came.
+  const month = (v) => {
+    const m = /^(\d{4})-(\d{2})$/.exec(String(v));
+    return m && MONTH_NAMES[m[2] - 1] ? `${MONTH_NAMES[m[2] - 1]} ${m[1]}` : String(v ?? "");
+  };
+
+  function tile(k, currency) {
+    const amounts = list(k.amounts);
+    const records = k.count == null ? "" : `${num(k.count)} record${k.count === 1 ? "" : "s"}`;
+    let value, sub;
+    if (amounts.length) {
+      value = amounts.map((a) => `<span>${fmt(a.value, "inr", a.currency || currency)}</span>`).join("");
+      sub = [k.measure, records].filter(Boolean).join(" · ");
+    } else if (k.state === "OK") {
+      value = `<span>${num(k.count)}</span>`;
+      sub = "";
+    } else {
+      value = `<span class="c360-state">${esc(STATE_TEXT[k.state] || "Not available")}</span>`;
+      sub = records;
+    }
+    return `<li class="c360-kpi" data-state="${esc(k.state)}"><span class="c360-kpi-label">${esc(k.label)}${partialBadge(k.partial)}</span>
+      <span class="c360-kpi-value">${value}</span>${sub ? `<span class="c360-hint">${esc(sub)}</span>` : ""}${notes(k.notes)}</li>`;
+  }
+
+  const shown = (c, v, currency) => (c.unit === "money" ? fmt(v, "inr", c.currency || currency) : esc(num(v)));
+
+  // Horizontal bars: the label and value are real text, the SVG bar only repeats them.
+  function bars(c, points, currency) {
+    const max = Math.max(0, ...points.map((p) => num(p.value)));
+    return `<ul class="c360-bars">${points.map((p) => {
+      const width = max > 0 ? Math.max(0, (num(p.value) / max) * 100) : 0;
+      return `<li><span class="c360-bar-label">${esc(p.label)}${partialBadge(p.partial)}</span><span class="c360-bar-value">${shown(c, p.value, currency)}</span>
+        <svg class="c360-bar" width="100%" height="8" aria-hidden="true" focusable="false"><rect width="${width.toFixed(1)}%" height="8" rx="4"></rect></svg></li>`;
+    }).join("")}</ul>`;
+  }
+
+  // Columns over time, with a tooltip per column and the same figures as a table.
+  function columns(c, points, currency) {
+    const W = 288, H = 96, BASE = 80, slot = W / points.length;
+    const max = Math.max(0, ...points.map((p) => num(p.value)));
+    const marks = points.map((p, i) => {
+      const h = max > 0 ? (Math.max(0, num(p.value)) / max) * 66 : 0;
+      const x = i * slot + 3, w = slot - 6, r = Math.min(4, h, w / 2), top = BASE - h;
+      const path = h > 0 ? `<path d="M${x} ${BASE}V${top + r}q0 ${-r} ${r} ${-r}h${w - 2 * r}q${r} 0 ${r} ${r}V${BASE}z"></path>` : "";
+      const peak = max > 0 && num(p.value) === max ? `<text x="${x + w / 2}" y="${top - 3}">${esc(num(p.value))}</text>` : "";
+      return `<g><title>${esc(month(p.label))}: ${esc(num(p.value))}</title><rect class="c360-hit" x="${i * slot}" y="0" width="${slot}" height="${BASE}"></rect>${path}${peak}<text x="${x + w / 2}" y="${H - 4}">${esc(month(p.label).slice(0, 1))}</text></g>`;
+    }).join("");
+    const label = `${c.title}: ${points.map((p) => `${month(p.label)} ${num(p.value)}`).join(", ")}`;
+    return `<svg class="c360-columns" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)}"><line x1="0" y1="${BASE}" x2="${W}" y2="${BASE}"></line>${marks}</svg>
+      <details><summary>Show as table</summary><table><thead><tr><th>Month</th><th>Count</th></tr></thead>
+      <tbody>${points.map((p) => `<tr><td>${esc(month(p.label))}</td><td>${shown(c, p.value, currency)}</td></tr>`).join("")}</tbody></table></details>`;
+  }
+
+  function chart(c, currency) {
+    const points = list(c.points);
+    const drawn = c.state === "OK" && points.length
+      ? (c.kind === "column" ? columns(c, points, currency) : bars(c, points, currency))
+      : `<p class="empty">${esc(STATE_TEXT[c.state] || "Not available")}.</p>`;
+    return `<figure class="c360-chart" data-state="${esc(c.state)}"><figcaption>${esc(c.title)}${partialBadge(c.partial)}</figcaption>${drawn}${notes(c.notes)}</figure>`;
+  }
+
   const PANELS = {
+    "insights": (panel, data, labels) => {
+      const insights = data.insights || {};
+      const kpis = list(insights.kpis), charts = list(insights.charts);
+      if (!kpis.length && !charts.length) return null;
+      const tiles = kpis.length ? `<ul class="c360-kpis">${kpis.map((k) => tile(k, panel.currency)).join("")}</ul>` : "";
+      return section(labels.insights || "At a glance", tiles + charts.map((c) => chart(c, panel.currency)).join(""));
+    },
+
+    // panel.hideEmpty (company header) leaves out fields that have no value.
     "profile-card": (panel, data, labels) => section(labels.customer || "Customer",
-      `<dl>${panel.fields.map((f) => `<dt>${esc(FIELD_LABELS[f] || f)}</dt><dd>${esc(get(data.profile, f) || "—")}</dd>`).join("")}</dl>`),
+      `<dl>${panel.fields.filter((f) => !panel.hideEmpty || get(data.profile, f)).map((f) => `<dt>${esc(FIELD_LABELS[f] || f)}</dt><dd>${esc(get(data.profile, f) || "—")}</dd>`).join("")}</dl>`),
+
+    "contacts-list": (panel, data, labels) => {
+      const rows = Array.isArray(data.contacts) ? data.contacts : [];
+      const st = sourceStatus(data, "contacts", rows.length);
+      const list = rows.length === 0 ? "" :
+        `<ul class="timeline">${rows.map((c) =>
+          `<li>${esc(scalar(c.name))}<time>${esc([c.role, c.email, c.phone].map((v) => String(scalar(v))).filter(Boolean).join(" · "))}</time></li>`).join("")}</ul>`;
+      return section(labels.contacts || "Contacts", body(list, rows.length, st, "No contacts found."), st.partial);
+    },
 
     "holdings-table": (panel, data, labels) => {
       const rows = Array.isArray(data.holdings) ? data.holdings : [];
       const st = sourceStatus(data, "holdings", rows.length);
       const table = rows.length === 0 ? "" :
         `<table><thead><tr>${panel.columns.map((c) => `<th>${esc(c.title)}</th>`).join("")}</tr></thead>
-       <tbody>${rows.map((h) => `<tr>${panel.columns.map((c) => `<td>${fmt(get(h, c.key), c.format, panel.currency)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+       <tbody>${rows.map((h) => `<tr>${panel.columns.map((c) => `<td>${fmt(get(h, c.key), c.format, (h.attributes && h.attributes.currency) || panel.currency)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
       return section(labels.holdings || "Holdings", body(table, rows.length, st, "None found."), st.partial);
     },
 
@@ -111,7 +204,8 @@
         this.innerHTML = "";
         for (const panel of config.panels) {
           const render = PANELS[panel.type];
-          if (render) this.append(render(panel, data, config.labels || {}));
+          const el = render && render(panel, data, config.labels || {});
+          if (el) this.append(el);
         }
         for (const btn of this.querySelectorAll("[data-c360-retry]")) btn.addEventListener("click", () => this.load());
       } catch (err) {

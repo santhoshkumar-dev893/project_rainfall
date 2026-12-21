@@ -23,11 +23,11 @@
   -->
   <form id="pick">
     <label>CRM org ID <input name="tenant" required></label>
-    <label>Contact ID <input name="customer" required></label>
+    <label>Record ID <input name="customer" required></label>
     <label>Engine URL <input name="api" value="http://localhost:8080"></label>
     <button>Show Customer 360</button>
   </form>
-  <div class="note">Inside Zoho CRM the widget fills these in from the open Contact. Here you type them.</div>
+  <div class="note">Inside Zoho CRM the widget fills these in from the open record (Account or Contact). Here you type them.</div>
   <customer-360 id="c360"></customer-360>
   <script>
     const params = new URLSearchParams(location.search);

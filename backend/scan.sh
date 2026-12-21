@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Usage: ./scan.sh <ORG_ID> [contactId]
-# Runs the scan, saves the proposal, and if a contact id is given approves it and fetches that contact's 360.
+# Usage: ./scan.sh <ORG_ID> [recordId]
+# Runs the scan, saves the proposal, and if a record id (Account or Contact) is given approves it and fetches that record's 360.
 set -euo pipefail
 ORG=${1:?org id}; BASE=${BASE:-http://localhost:8080}/api/v1/tenants/$ORG
 mkdir -p out

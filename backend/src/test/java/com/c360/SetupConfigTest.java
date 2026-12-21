@@ -450,4 +450,76 @@ class SetupConfigTest {
         assertThatThrownBy(() -> setup.approve("bank1", noCustomer))
                 .isInstanceOfSatisfying(ApiAccessException.class, e -> assertThat(e.status()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY));
     }
+
+    /**
+     * A store in which another admin publishes, with one more mask, right after the live masks are next read.
+     * Arm it by setting the flag.
+     */
+    private static InMemoryConfigStore racingStore(AtomicBoolean armed) {
+        return new InMemoryConfigStore(1000) {
+            @Override public Optional<com.c360.pack.ConfigVersion> version(String tenant, long number) {
+                var read = super.version(tenant, number);
+                if (armed.getAndSet(false)) {
+                    var live = read.orElseThrow().pack();
+                    var masks = new java.util.TreeSet<>(live.maskedFields());
+                    masks.add("Loans.EMI");
+                    var other = new DomainPack(live.tenantId(), live.domain(), live.confidence(), live.status(), live.customer(),
+                            live.holdings(), live.timeline(), masks, live.layout(), live.evidence());
+                    publish(tenant, head(tenant).orElseThrow().revision(),
+                            new Publication(java.time.Instant.now(), "other", "race", other, null));
+                }
+                return read;
+            }
+        };
+    }
+
+    /** C1: a publish that lands after the live masks were read must not be overwritten by a pack without its masks. */
+    @Test
+    void publishAndApproveAreRefusedWhenAnotherPublishLandsInBetween() {
+        for (var legacy : new boolean[] {false, true}) {
+            var armed = new AtomicBoolean();
+            var packs = new InMemoryPackStore(racingStore(armed));
+            var svc = new SetupService(new SchemaScanner(), new AutoMapper(), packs, EngineTest.PROPS);
+            svc.scan("bank1", bank());
+            svc.publish("bank1", svc.draftView("bank1").revision(), "v1", "u1");
+            var rev = svc.draftView("bank1").revision();
+            armed.set(true);
+            assertThatThrownBy(() -> {
+                if (legacy) svc.approve("bank1", null);
+                else svc.publish("bank1", rev, "v2", "u1");
+            }).as("legacy=" + legacy).isInstanceOfSatisfying(ApiAccessException.class,
+                    e -> assertThat(e.status()).isEqualTo(HttpStatus.CONFLICT));
+            assertThat(packs.find("bank1").orElseThrow().maskedFields()).as("legacy=" + legacy).contains("Loans.EMI");
+        }
+    }
+
+    /** I1: only the last mask override of a field counts, so hide, remove, hide stays publishable. */
+    @Test
+    void hideRemoveHideStaysPublishableAfterItIsLive() {
+        scanned();
+        setup.overrides("bank1", setup.draftView("bank1").revision(), List.of(ConfigOp.addMask("Loans.EMI"),
+                ConfigOp.removeMask("Loans.EMI"), ConfigOp.addMask("Loans.EMI")), "u1");
+        setup.publish("bank1", setup.draftView("bank1").revision(), "v1", "u1");
+        assertThat(setup.validate("bank1").errors()).isEmpty();
+        setup.publish("bank1", setup.draftView("bank1").revision(), "v2", "u1");
+        assertThat(setup.liveVersion("bank1")).isEqualTo(2L);
+        assertThat(store.find("bank1").orElseThrow().maskedFields()).contains("Loans.EMI");
+    }
+
+    /** I2: a rollback must keep every live mask, even on a field the latest scan no longer has. */
+    @Test
+    void rollbackKeepsLiveMasksOfFieldsMissingFromTheLatestScan() {
+        scanned();
+        setup.publish("bank1", setup.draftView("bank1").revision(), "v1", "u1");
+        setup.overrides("bank1", setup.draftView("bank1").revision(), List.of(ConfigOp.addMask("Loans.EMI")), "u1");
+        setup.publish("bank1", setup.draftView("bank1").revision(), "v2", "u1");
+        var crm = bank();
+        crm.fields.put("Loans", crm.fields.get("Loans").stream().filter(x -> !"EMI".equals(x.get("api_name"))).toList());
+        var schema = new SchemaScanner().scan(crm);
+        store.config().saveGenerated("bank1", new AutoMapper().propose("bank1", schema), schema);   // a re-scan, without the cooldown
+
+        assertThatThrownBy(() -> setup.activate("bank1", 1, "u1"))
+                .isInstanceOfSatisfying(ApiAccessException.class, e -> assertThat(e.status()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY));
+        assertThat(setup.liveVersion("bank1")).isEqualTo(2L);
+    }
 }
