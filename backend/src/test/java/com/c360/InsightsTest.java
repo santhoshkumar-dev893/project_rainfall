@@ -315,4 +315,64 @@ class InsightsTest {
         assertThat(c360.holdings()).singleElement().satisfies(h -> assertThat(h.attributes()).doesNotContainKey("due"));
         assertThat(kpi(c360.insights(), "due:Renewals|lookup:Holder").state()).isEqualTo(HIDDEN);
     }
+
+    // ---- chart selection (ChartPlanner wired into the builder)
+
+    @Test
+    void aFewStatusesBecomeADonutWithAReasonAndTheOldFieldsStayInTheJson() {
+        var crm = org();
+        rows(crm, "Loans", money("Outstanding_Amount", 1, "Active", "INR"), money("Outstanding_Amount", 1, "Active", "INR"),
+                money("Outstanding_Amount", 1, "Closed", "INR"), money("Outstanding_Amount", 1, "Pending", "INR"));
+        var in = build(pack(Set.of(), List.of(LOANS), List.of()), crm);
+        var breakdown = chart(in, "breakdown");
+        assertThat(breakdown.kind()).isEqualTo("donut");
+        assertThat(breakdown.why()).isNotBlank();
+        assertThat(breakdown.fallback()).isEqualTo("bar");
+        var json = tools.jackson.databind.json.JsonMapper.builder().build().valueToTree(breakdown);
+        for (var key : List.of("id", "title", "kind", "unit", "currency", "state", "partial", "points", "notes", "why", "fallback", "columns")) {
+            assertThat(json.has(key)).as(key).isTrue();
+        }
+        assertThat(new Insights.Chart("i", "t", "bar", "count", null, OK, false, List.of(), List.of()).columns()).isEmpty();
+    }
+
+    @Test
+    void twoRecordsAreATableNotAChartAndSourcesAreNeverADonut() {
+        var crm = org();
+        rows(crm, "Loans", money("Outstanding_Amount", 100, "Active", "INR"), money("Outstanding_Amount", 250, "Closed", "INR"));
+        rows(crm, "Deposits", money("Deposit_Amount", 40, "Active", "INR"));
+        var in = build(pack(Set.of(), List.of(LOANS, DEPOSITS), List.of()), crm);
+        assertThat(chart(in, "breakdown").kind()).isEqualTo("table");
+        assertThat(chart(in, "breakdown").columns()).containsExactly("Status", "Records");
+        assertThat(chart(in, "amounts").kind()).isEqualTo("bar");
+        assertThat(in.charts()).hasSizeLessThanOrEqualTo(com.c360.engine.ChartPlanner.MAX_CHARTS);
+    }
+
+    @Test
+    void twelveMonthsOfActivityIsALineAndOneValueIsATile() {
+        var crm = org();
+        var calls = new java.util.ArrayList<Map<String, Object>>();
+        for (int i = 0; i < 6; i++) calls.add(Map.of("Subject", "s", "At", TODAY.minusMonths(i) + "T00:00:00+05:30"));
+        crm.related.put("Calls?Who_Id=1", calls);
+        rows(crm, "Loans", money("Outstanding_Amount", 100, "Active", "INR"));
+        var in = build(pack(Set.of(), List.of(LOANS), List.of(CALLS)), crm);
+        assertThat(chart(in, "activity").kind()).isEqualTo("line");
+        assertThat(chart(in, "activity").points()).hasSize(12);
+        assertThat(chart(in, "amounts").kind()).isEqualTo("kpi");
+        assertThat(chart(in, "amounts").state()).isEqualTo(NOT_ENOUGH);
+    }
+
+    @Test
+    void aMaskedFieldsValuesAndLabelsNeverReachAChartPointOrTable() {
+        var crm = org();
+        // Loans.Status is masked; Deposits has two plain records, which become a table.
+        rows(crm, "Loans", money("Outstanding_Amount", 5, "LoanSecretStatus", "INR"), money("Outstanding_Amount", 6, "LoanSecretStatus", "INR"),
+                money("Outstanding_Amount", 7, "OtherLoanSecret", "INR"));
+        rows(crm, "Deposits", money("Deposit_Amount", 40, "Active", "INR"), money("Deposit_Amount", 9, "Closed", "INR"));
+        var in = build(pack(Set.of("Loans.Status"), List.of(LOANS, DEPOSITS), List.of()), crm);
+        var breakdown = chart(in, "breakdown");
+        assertThat(breakdown.title()).isEqualTo("Deposits by status");
+        assertThat(breakdown.kind()).isEqualTo("table");
+        assertThat(in.charts().toString()).doesNotContain("LoanSecretStatus").doesNotContain("OtherLoanSecret");
+        assertThat(in.toString()).doesNotContain("LoanSecretStatus").doesNotContain("OtherLoanSecret");
+    }
 }

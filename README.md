@@ -42,6 +42,40 @@ Amounts are never added across sources or currencies, nothing is derived from a 
 could not be read or was cut off is labelled instead of counted as zero. Restart the engine and publish again to
 get the panel on an existing setup.
 
+### Which chart or table is shown
+
+`engine/ChartPlanner.java` picks the kind from the shape of each data source, with fixed rules and no I/O. Each
+chart in `insights.charts` keeps its id, title, unit, state and points, and now also carries `kind`, a short `why`,
+a `fallback` kind and, for a table, its named `columns`. At most four are planned for one screen.
+
+| The data | Shown as |
+| --- | --- |
+| One value, or one category | `kpi`: a tile (the chart says `NOT_ENOUGH`, nothing is drawn twice) |
+| 2 to 6 categories of one measure, none negative, total above zero | `donut` (fallback `bar`) |
+| 2 to 6 categories with a negative or a zero total | `bar` |
+| 7 or more categories | `bar` of the top 6 plus "Other" (never more than 10 plus "Other") |
+| Fewer than 3 records, or most of the total in "Other" | `table` with named columns |
+| Values over 3 to 5 time buckets | `column` (fallback `table`) |
+| Values over 6 or more time buckets | `line` (fallback `table`) |
+| Fewer than 3 time buckets | `table` |
+| One value per source, 2 or more | `bar`, side by side; never a donut, never an "Other", cut at 10 |
+| Several currencies, a masked field, a source that failed or was refused | No chart; the state says why |
+
+Amounts are never charted or added across currencies or across sources, and a masked field is never charted or
+tabulated. The widget draws `donut`, `bar`, `column`, `line` (SVG, no libraries) and `table`; an older response with
+only `bar` and `column` still renders, and a donut that could not be drawn honestly is drawn as bars.
+
+`engine/ChartSpecValidator.java` is the check for a layout proposed from outside (a later AI step, not built yet).
+It takes the proposal (kind, source id, fields, measure, series, categories), the same statistics and the pack's
+mapped, non-masked fields, and returns accepted or rejected with a reason per proposal. It rejects an unknown kind,
+a source or field not in the pack, a masked field, too many series or slices, a donut on negative, zero-total or
+mixed-currency data, a column or line without enough time buckets, a chart with no data behind it, and anything
+past the cap. It makes no AI call and no network call, and a rejected proposal falls back to the planner's rules.
+Counts are taken from the statistics, not from the proposal, and a named measure is judged against that measure's
+statistics (no measure means the record count). A donut is accepted only for categories of one measure. The
+cross-source amounts chart and the all-sources activity chart use source id `*`, which a proposal cannot name, so
+only per-source charts (such as records by status or type) can be proposed.
+
 ## Domain templates
 `setup/DomainTemplates.java` holds the banking (accounts, loans, cards, deposits, applications) and insurance
 (policies, claims, premiums, renewals) vocabularies. A module matches a concept by the words in its name and its
@@ -140,7 +174,7 @@ masked field mapped to `segment`) is now also withheld. If the field list cannot
 rest of the profile loads as before. All existing fields are unchanged.
 
 The widget (`widget/app/customer-360.js`) renders one screen from this response: a header, then tabs. A tab or card is
-shown only when its data exists: Overview (KPI tiles, donut or bar charts, holdings summary), Profile (grouped
+shown only when its data exists: Overview (KPI tiles, donut, bar, column, line or table charts, holdings summary), Profile (grouped
 `profile.fields`), the holdings tab, History, and Related contacts (company customers only). A source that failed or was
 refused keeps its tab and says so. Role views and actions are not part of it yet.
 

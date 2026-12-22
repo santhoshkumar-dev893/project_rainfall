@@ -1,10 +1,11 @@
 package com.c360.engine;
 
 import com.c360.common.Masking;
+import com.c360.engine.ChartPlanner.Shape;
+import com.c360.engine.ChartPlanner.Stats;
 import com.c360.model.Holding;
 import com.c360.model.Insights;
 import com.c360.model.Insights.Amount;
-import com.c360.model.Insights.Chart;
 import com.c360.model.Insights.Kpi;
 import com.c360.model.Insights.Point;
 import com.c360.model.Insights.State;
@@ -29,7 +30,8 @@ import java.util.function.Function;
 /**
  * KPI tiles and up to three charts from the rows already fetched; it makes no CRM calls. Rules: amounts are only
  * ever added within one source and one currency; nothing is derived from a masked field; a source that was not
- * fully read is reported as such, never counted as zero.
+ * fully read is reported as such, never counted as zero. This class only aggregates; which chart or table each
+ * aggregate becomes is decided by {@link ChartPlanner}.
  */
 final class InsightsBuilder {
     private InsightsBuilder() {}
@@ -40,7 +42,6 @@ final class InsightsBuilder {
 
     private static final int DUE_DAYS = 60;
     private static final int MONTHS = 12;
-    private static final int CATEGORIES = 6;
     /** Template concepts whose date field means "when this has to be renewed". */
     private static final Set<String> RENEWABLE = Set.of("renewals", "policies");
 
@@ -52,17 +53,19 @@ final class InsightsBuilder {
             var h = d.source();
             if (h.dateField() != null && h.concept() != null && RENEWABLE.contains(h.concept())) kpis.add(due(hidden, d, today));
         }
-        var charts = new ArrayList<Chart>();
-        if (!holdings.isEmpty()) charts.add(amounts(holdings, kpis));
+        var stats = new ArrayList<Stats>();
+        if (!holdings.isEmpty()) stats.add(amounts(holdings, kpis));
         var breakdown = breakdown(hidden, holdings);
-        if (breakdown != null) charts.add(breakdown);
-        if (!timeline.isEmpty()) charts.add(activity(hidden, timeline, today));
-        return new Insights(List.copyOf(kpis), List.copyOf(charts));
+        if (breakdown != null) stats.add(breakdown);
+        if (!timeline.isEmpty()) stats.add(activity(hidden, timeline, today));
+        return new Insights(List.copyOf(kpis), ChartPlanner.plan(stats, hidden));
     }
 
     // ---- tiles
 
     private static String id(HoldingSource h) { return h.module() + "|" + h.relatedList(); }
+
+    private static String qualified(String module, String field) { return module + "." + field; }
 
     private static boolean hidden(Set<String> masked, String module, String field) {
         return field != null && masked.contains(module + "." + field);
@@ -141,13 +144,14 @@ final class InsightsBuilder {
 
     // ---- charts
 
-    /** One bar per source, side by side and never stacked: each measures something different. */
-    private static Chart amounts(List<HoldingData> holdings, List<Kpi> kpis) {
+    /** One value per source, side by side and never stacked: each measures something different. */
+    private static Stats amounts(List<HoldingData> holdings, List<Kpi> kpis) {
         var byId = new LinkedHashMap<String, Kpi>();
         kpis.forEach(k -> byId.putIfAbsent(k.id(), k));
         var points = new ArrayList<Point>();
         var currencies = new java.util.HashSet<String>();
         var notes = new ArrayList<String>();
+        var fields = new ArrayList<String>();
         boolean partial = false;
         boolean mixed = false;
         boolean hidden = false;
@@ -168,16 +172,18 @@ final class InsightsBuilder {
             var amount = k.amounts().getFirst();
             currencies.add(amount.currency() == null ? "" : amount.currency());
             points.add(new Point(k.label() + ": " + k.measure(), amount.value(), k.partial()));
+            // Only the fields a drawn point came from: a hidden source must not hide the others.
+            var h = d.source();
+            fields.add(qualified(h.module(), h.valueField()));
+            if (h.currencyField() != null) fields.add(qualified(h.module(), h.currencyField()));
         }
         var title = "Amounts by source (not added together)";
-        State state;
-        if (mixed || currencies.size() > 1) state = State.MIXED_CURRENCY;
-        else if (points.size() >= 2) state = State.OK;
-        else if (!points.isEmpty()) state = State.NOT_ENOUGH;
-        else state = hidden ? State.HIDDEN : emptyState(holdings.stream().map(HoldingData::status).toList());
-        var currency = state == State.OK && !currencies.iterator().next().isEmpty() ? currencies.iterator().next() : null;
-        return new Chart("amounts", title, "bar", "money", currency, state, partial,
-                state == State.OK ? points : List.of(), notes);
+        // Mixed currencies and "one value" are decided by the planner; here only why there is nothing, if so.
+        var state = !points.isEmpty() ? State.OK
+                : hidden ? State.HIDDEN : emptyState(holdings.stream().map(HoldingData::status).toList());
+        var single = currencies.size() == 1 ? currencies.iterator().next() : "";
+        return new Stats("amounts", "*", Shape.SOURCES, title, "Source", "Amount", "money", single.isEmpty() ? null : single,
+                mixed || currencies.size() > 1, state, partial, 0, 0, points, fields, notes);
     }
 
     /**
@@ -185,15 +191,15 @@ final class InsightsBuilder {
      * Sources are not combined, because "Active" means something different in each. Null when no source maps
      * an unmasked status or type field.
      */
-    private static Chart breakdown(Set<String> masked, List<HoldingData> holdings) {
-        Chart fallback = null;
+    private static Stats breakdown(Set<String> masked, List<HoldingData> holdings) {
+        Stats fallback = null;
         for (var by : List.of("status", "type")) {
             for (var d : holdings) {
                 var h = d.source();
                 var field = "status".equals(by) ? h.statusField() : h.typeField();
                 if (field == null || hidden(masked, h.module(), field)) continue;
                 Function<Holding, String> group = "status".equals(by) ? Holding::status : Holding::type;
-                var chart = groups(h.label() + " by " + by, d, group);
+                var chart = groups(h.label() + " by " + by, "status".equals(by) ? "Status" : "Type", qualified(h.module(), field), d, group);
                 if (chart.state() == State.OK) return chart;
                 if (fallback == null || fallback.state() != State.NOT_ENOUGH) fallback = chart;
             }
@@ -201,40 +207,35 @@ final class InsightsBuilder {
         return fallback;
     }
 
-    private static Chart groups(String title, HoldingData d, Function<Holding, String> group) {
+    /** Every group, largest first; the planner decides how many to show and as what. */
+    private static Stats groups(String title, String dimension, String field, HoldingData d, Function<Holding, String> group) {
         var problem = problem(d.status().state());
-        if (problem != null) return new Chart("breakdown", title, "bar", "count", null, problem, false, List.of(), List.of());
+        if (problem != null) {
+            return new Stats("breakdown", id(d.source()), Shape.CATEGORY, title, dimension, "Records", "count", null, false,
+                    problem, false, 0, 0, List.of(), List.of(field), List.of());
+        }
         var counts = new LinkedHashMap<String, Integer>();
         for (var row : d.rows()) {
             var value = group.apply(row);
             // Scrubbed as well, in case free text was mapped as the status or type.
             counts.merge(value == null || value.isBlank() ? "Not set" : Masking.scrub(value), 1, Integer::sum);
         }
-        var sorted = counts.entrySet().stream()
-                .sorted(Map.Entry.<String, Integer>comparingByValue(Comparator.reverseOrder())).toList();
-        var points = new ArrayList<Point>();
         boolean partial = d.status().truncated();
-        int other = 0;
-        for (int i = 0; i < sorted.size(); i++) {
-            // The last slot becomes "Other" only when more than one group would not fit.
-            if (i < CATEGORIES || sorted.size() == CATEGORIES + 1) {
-                points.add(new Point(sorted.get(i).getKey(), BigDecimal.valueOf(sorted.get(i).getValue()), partial));
-            } else {
-                other += sorted.get(i).getValue();
-            }
-        }
-        if (other > 0) points.add(new Point("Other", BigDecimal.valueOf(other), partial));
+        var points = counts.entrySet().stream()
+                .sorted(Map.Entry.<String, Integer>comparingByValue(Comparator.reverseOrder()))
+                .map(e -> new Point(e.getKey(), BigDecimal.valueOf(e.getValue()), partial)).toList();
         var state = d.rows().isEmpty() ? State.NO_DATA : counts.size() < 2 ? State.NOT_ENOUGH : State.OK;
         var notes = partial ? List.of("Only the first " + d.rows().size() + " records were counted.") : List.<String>of();
-        return new Chart("breakdown", title, "bar", "count", null, state, partial,
-                state == State.OK ? points : List.of(), notes);
+        return new Stats("breakdown", id(d.source()), Shape.CATEGORY, title, dimension, "Records", "count", null, false,
+                state, partial, d.rows().size(), 0, state == State.OK ? points : List.of(), List.of(field), notes);
     }
 
     /** Interactions per month over the last 12 months, from every row fetched, not just the timeline shown. */
-    private static Chart activity(Set<String> masked, List<TimelineData> timeline, LocalDate today) {
+    private static Stats activity(Set<String> masked, List<TimelineData> timeline, LocalDate today) {
         var months = new LinkedHashMap<YearMonth, Integer>();
         for (int i = MONTHS - 1; i >= 0; i--) months.put(YearMonth.from(today).minusMonths(i), 0);
         var notes = new ArrayList<String>();
+        var fields = new ArrayList<String>();
         boolean partial = false;
         int hidden = 0;
         int counted = 0;
@@ -247,6 +248,7 @@ final class InsightsBuilder {
                 continue;
             }
             read.add(d.status());
+            fields.add(qualified(t.module(), t.timeField()));
             var problem = problem(d.status().state());
             if (problem != null) {
                 partial = true;
@@ -267,7 +269,8 @@ final class InsightsBuilder {
                 : hidden == timeline.size() ? State.HIDDEN : emptyState(read);
         var points = state != State.OK ? List.<Point>of() : months.entrySet().stream()
                 .map(e -> new Point(e.getKey().toString(), BigDecimal.valueOf(e.getValue()), false)).toList();
-        return new Chart("activity", "Activity, last 12 months", "column", "count", null, state, partial, points, notes);
+        return new Stats("activity", "*", Shape.TIME, "Activity, last 12 months", "Month", "Interactions", "count", null, false,
+                state, partial, counted, MONTHS, points, fields, notes);
     }
 
     // ---- states

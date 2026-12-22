@@ -120,13 +120,10 @@
       <tbody>${points.map((p) => `<tr><td>${esc(month(p.label))}</td><td>${shown(c, p.value, currency)}</td></tr>`).join("")}</tbody></table></details>`;
   }
 
-  // A share of a whole (a few categories that add up to something) reads best as a donut; many categories or
-  // anything that is not a whole stays as bars. The legend repeats every figure as text.
+  // The server decides the kind (a donut only for a few non-negative shares of one measure). The legend repeats every figure as text.
   const compact = (v) => new Intl.NumberFormat("en-IN", { notation: "compact", maximumFractionDigits: 1 }).format(v);
-  function wholeShare(c, points) {
-    return c.kind === "bar" && points.length >= 2 && points.length <= 6
-      && points.every((p) => num(p.value) >= 0) && points.reduce((a, p) => a + num(p.value), 0) > 0;
-  }
+  // Defensive only: a donut that cannot be drawn honestly (negative or zero total) is drawn as bars instead.
+  const canDonut = (points) => points.length >= 2 && points.every((p) => num(p.value) >= 0) && points.reduce((a, p) => a + num(p.value), 0) > 0;
   function donut(c, points, currency) {
     const R = 58, SIZE = 150, CIRC = 2 * Math.PI * R;
     const total = points.reduce((a, p) => a + num(p.value), 0);
@@ -145,16 +142,51 @@
     return `<div class="c360-donut-wrap">${svg}${legend}</div>`;
   }
 
+  // A series over time as a line: every point has a tooltip, and the same figures are listed as a table.
+  function line(c, points, currency) {
+    const W = 288, H = 96, BASE = 80, TOP = 14, n = points.length;
+    const vals = points.map((p) => num(p.value));
+    const lo = Math.min(0, ...vals), hi = Math.max(0, ...vals), span = hi - lo || 1;
+    const x = (i) => 6 + (i * (W - 12)) / Math.max(n - 1, 1);
+    const y = (v) => TOP + (1 - (v - lo) / span) * (BASE - TOP);
+    const path = vals.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join("");
+    const dots = points.map((p, i) => `<g><title>${esc(month(p.label))}: ${esc(num(p.value))}</title><circle cx="${x(i).toFixed(1)}" cy="${y(num(p.value)).toFixed(1)}" r="2.5"></circle></g>`).join("");
+    const peak = vals.indexOf(hi);
+    const peakText = hi > 0 ? `<text x="${x(peak).toFixed(1)}" y="${(y(hi) - 5).toFixed(1)}">${esc(hi)}</text>` : "";
+    const ends = `<text x="6" y="${H - 4}" class="c360-line-end">${esc(month(points[0].label))}</text><text x="${W - 6}" y="${H - 4}" class="c360-line-end c360-line-last">${esc(month(points[n - 1].label))}</text>`;
+    const label = `${c.title}: ${points.map((p) => `${month(p.label)} ${num(p.value)}`).join(", ")}`;
+    return `<svg class="c360-line" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)}"><line x1="0" y1="${y(0).toFixed(1)}" x2="${W}" y2="${y(0).toFixed(1)}"></line>
+      <path d="${path}"></path>${dots}${peakText}${ends}</svg>
+      <details><summary>Show as table</summary>${plainTable(c, points, currency, ["Month", "Count"])}</details>`;
+  }
+
+  // A small table; the column names come from the server for a table chart and are escaped like any other text.
+  function plainTable(c, points, currency, cols) {
+    return `<div class="c360-tbl-wrap"><table class="c360-tbl"><thead><tr><th>${esc(cols[0])}</th><th>${esc(cols[1])}</th></tr></thead>
+      <tbody>${points.map((p) => `<tr><td data-l="${esc(cols[0])}">${esc(month(p.label))}${partialBadge(p.partial)}</td><td class="num" data-l="${esc(cols[1])}">${shown(c, p.value, currency)}</td></tr>`).join("")}</tbody></table></div>`;
+  }
+
   // caption=false when the card around the chart already carries the title.
   function chart(c, currency, caption = true) {
     const points = list(c.points);
+    const cols = list(c.columns).map(String);
     let drawn;
     if (c.state === "OK" && points.length) {
-      drawn = c.kind === "column" ? columns(c, points, currency) : wholeShare(c, points) ? donut(c, points, currency) : bars(c, points, currency);
+      // Kinds from the server: donut, bar, column, line, table. An older server sent only bar and column;
+      // anything unknown is drawn as bars, which are always honest.
+      if (c.kind === "column") drawn = columns(c, points, currency);
+      else if (c.kind === "line" && points.length >= 2) drawn = line(c, points, currency);
+      else if (c.kind === "table") drawn = plainTable(c, points, currency, [cols[0] || "Category", cols[1] || "Value"]);
+      else if (c.kind === "donut" && canDonut(points)) drawn = donut(c, points, currency);
+      else drawn = bars(c, points, currency);
+    } else if (c.kind === "kpi") {
+      // One value or one category: the tile above already carries it, so nothing is drawn twice.
+      drawn = `<p class="empty">${esc(c.why || "Shown as a tile, not a chart")}</p>`;
     } else {
       drawn = `<p class="empty">${esc(STATE_TEXT[c.state] || "Not available")}.</p>`;
     }
-    return `<figure class="c360-chart" data-state="${esc(c.state)}">${caption ? `<figcaption>${esc(c.title)}${partialBadge(c.partial)}</figcaption>` : ""}${drawn}${notes(c.notes)}</figure>`;
+    const why = c.why && c.state === "OK" && points.length ? ` title="${esc(c.why)}"` : "";
+    return `<figure class="c360-chart" data-state="${esc(c.state)}" data-kind="${esc(c.kind || "bar")}"${why}>${caption ? `<figcaption>${esc(c.title)}${partialBadge(c.partial)}</figcaption>` : ""}${drawn}${notes(c.notes)}</figure>`;
   }
 
   // ---- Small icons for the header (fixed markup, no data in it).

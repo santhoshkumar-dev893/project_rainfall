@@ -20,7 +20,24 @@ public record Insights(List<Kpi> kpis, List<Chart> charts) {
 
     public record Point(String label, BigDecimal value, boolean partial) {}
 
-    /** kind is "bar" or "column"; unit is "money" or "count". points are empty unless the state is OK. */
+    /**
+     * kind is "donut", "bar", "column", "line", "table" or "kpi" (older servers sent only "bar" and "column"); unit is
+     * "money" or "count". points are empty unless the state is OK. why is a short reason the planner chose this kind,
+     * fallback the kind to use where this one cannot be drawn (null when there is none), and columns the named
+     * columns of a "table" (empty otherwise). A "kpi" chart is not drawn: the value is already a tile.
+     */
     public record Chart(String id, String title, String kind, String unit, String currency,
-                        State state, boolean partial, List<Point> points, List<String> notes) {}
+                        State state, boolean partial, List<Point> points, List<String> notes,
+                        String why, String fallback, List<String> columns) {
+
+        public Chart {
+            columns = columns == null ? List.of() : columns;
+        }
+
+        /** A chart without a reason, fallback or named columns, as before the planner existed. */
+        public Chart(String id, String title, String kind, String unit, String currency,
+                     State state, boolean partial, List<Point> points, List<String> notes) {
+            this(id, title, kind, unit, currency, state, partial, points, notes, null, null, List.of());
+        }
+    }
 }
