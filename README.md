@@ -128,6 +128,22 @@ never touched by a scan, an override or a discard.
 
 `GET /ui-config` also returns `configVersion`, the live version number.
 
+**Customer 360 response, `profile.fields` (additive).** `GET /customers/{id}/360` and the draft preview now also carry
+`profile.fields`: a list of `{key, label, value, group, type, masked}` built from the customer record's own fields, read
+from the CRM's field list at request time (so any org's fields appear without a setup step). Noise and unsupported types
+(system times, owners of the record, images, files, sub-forms), empty values and invisible fields are left out. At most 30
+fields are sent, each value at most 200 characters (a longer one ends in "…"), and at most 50 field names are asked of
+Zoho. A field is masked when the pack masks it or the mask floor does (identifier names, email and phone types, Zoho
+masking). A masked text keeps its last four characters (or a masked email); a masked date, number, amount, yes/no or
+long text is sent as `value: null` with `masked: true`. A date written as text in a masked header field (for example a
+masked field mapped to `segment`) is now also withheld. If the field list cannot be read, `profile.fields` is `[]` and the
+rest of the profile loads as before. All existing fields are unchanged.
+
+The widget (`widget/app/customer-360.js`) renders one screen from this response: a header, then tabs. A tab or card is
+shown only when its data exists: Overview (KPI tiles, donut or bar charts, holdings summary), Profile (grouped
+`profile.fields`), the holdings tab, History, and Related contacts (company customers only). A source that failed or was
+refused keeps its tab and says so. Role views and actions are not part of it yet.
+
 Override ops: `DISABLE_SOURCE`, `ENABLE_SOURCE`, `SET_FIELD` (role `nameField|valueField|statusField|typeField|refField|timeField|summaryField|kindField`),
 `SET_LABEL`, `SET_CUSTOMER_FIELD` (role `displayName|organisation|segment|email|phone|industry|owner`), `SET_CUSTOMER_MODULE`
 (clears the customer fields so they are picked again, and re-points the scanned sources at the new module), `ADD_HOLDING`, `ADD_TIMELINE`, `ADD_MASK`, `REMOVE_MASK`.

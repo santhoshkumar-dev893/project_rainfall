@@ -47,6 +47,7 @@ class FakeCrm implements CrmClient {
     final Map<String, Long> delays = new HashMap<>();
     final java.util.Set<String> truncated = new java.util.HashSet<>();
     final List<String> requested = new java.util.concurrent.CopyOnWriteArrayList<>();
+    final List<String> recordFields = new java.util.concurrent.CopyOnWriteArrayList<>();
     final List<String> orderBys = new java.util.concurrent.CopyOnWriteArrayList<>();
     final java.util.concurrent.atomic.AtomicInteger inFlight = new java.util.concurrent.atomic.AtomicInteger();
     final java.util.concurrent.atomic.AtomicInteger maxInFlight = new java.util.concurrent.atomic.AtomicInteger();
@@ -77,6 +78,7 @@ class FakeCrm implements CrmClient {
     }
 
     @Override public Optional<Map<String, Object>> getRecord(String module, String id, String f) {
+        recordFields.add(f);
         return Optional.ofNullable(records.get(module + "/" + id));
     }
     @Override public List<Map<String, Object>> related(String module, String id, String list, String f) {

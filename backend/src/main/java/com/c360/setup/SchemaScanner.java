@@ -33,24 +33,27 @@ public class SchemaScanner {
         return new OrgSchema(modules);
     }
 
-    @SuppressWarnings("unchecked")
     private static List<FieldMeta> fields(CrmClient crm, String module) {
         var out = new ArrayList<FieldMeta>();
-        for (var f : crm.fields(module)) {
-            var lookup = f.get("lookup") instanceof Map<?, ?> l && l.get("module") instanceof Map<?, ?> lm
-                    ? str(lm.get("api_name")) : null;
-            var picks = f.get("pick_list_values") instanceof List<?> pl
-                    ? pl.stream().map(v -> str(((Map<String, Object>) v).get("display_value"))).filter(Objects::nonNull).toList()
-                    : List.<String>of();
-            var type = str(f.get("data_type"));
-            // Totals such as Grand_Total are formula fields that return currency: treat them as money.
-            if ("formula".equals(type) && f.get("formula") instanceof Map<?, ?> fm && "currency".equals(fm.get("return_type"))) {
-                type = "currency";
-            }
-            out.add(new FieldMeta(str(f.get("api_name")), str(f.get("field_label")), type,
-                    lookup, picks, isMasked(f), aiAllowed(f)));
-        }
+        for (var f : crm.fields(module)) out.add(fieldMeta(f));
         return out;
+    }
+
+    /** One CRM field description (as the metadata API returns it) reduced to what the mapper and the mask floor read. */
+    @SuppressWarnings("unchecked")
+    public static FieldMeta fieldMeta(Map<String, Object> f) {
+        var lookup = f.get("lookup") instanceof Map<?, ?> l && l.get("module") instanceof Map<?, ?> lm
+                ? str(lm.get("api_name")) : null;
+        var picks = f.get("pick_list_values") instanceof List<?> pl
+                ? pl.stream().map(v -> str(((Map<String, Object>) v).get("display_value"))).filter(Objects::nonNull).toList()
+                : List.<String>of();
+        var type = str(f.get("data_type"));
+        // Totals such as Grand_Total are formula fields that return currency: treat them as money.
+        if ("formula".equals(type) && f.get("formula") instanceof Map<?, ?> fm && "currency".equals(fm.get("return_type"))) {
+            type = "currency";
+        }
+        return new FieldMeta(str(f.get("api_name")), str(f.get("field_label")), type,
+                lookup, picks, isMasked(f), aiAllowed(f));
     }
 
     private static Map<String, String> relatedLists(CrmClient crm, String module) {

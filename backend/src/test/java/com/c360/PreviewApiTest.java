@@ -111,6 +111,22 @@ class PreviewApiTest {
         assertThat(setup.liveVersion("orgprev")).isNull();
     }
 
+    /** The draft preview builds profile.fields under the same masking rules as the live 360. */
+    @Test
+    void previewCarriesProfileFieldsMaskedUnderTheSameRules() throws Exception {
+        draft();
+        var r = post("/orgprev/setup/draft/preview", "admin-prev", "{\"customerId\":\"101\"}");
+        assertThat(r.statusCode()).as(r.body()).isEqualTo(200);
+        var fields = json.readTree(r.body()).get("profile").get("fields");
+        assertThat(fields.isArray()).isTrue();
+        var byKey = new java.util.HashMap<String, tools.jackson.databind.JsonNode>();
+        fields.forEach(f -> byKey.put(f.get("key").asText(), f));
+        assertThat(byKey.get("Email").get("value").asText()).isEqualTo("a***@example.com");
+        assertThat(byKey.get("Email").get("masked").asBoolean()).isTrue();
+        assertThat(byKey.get("Phone").get("value").asText()).isEqualTo("****3210");
+        assertThat(r.body()).doesNotContain("asha@example.com").doesNotContain("9876543210");
+    }
+
     @Test
     void removingAFloorMaskDoesNotUnmaskThePreview() throws Exception {
         draft();

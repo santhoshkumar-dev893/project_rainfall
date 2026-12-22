@@ -4,7 +4,7 @@ import com.c360.setup.OrgSchema.FieldMeta;
 import java.util.Set;
 
 /** Which fields the scan always masks: the ones Zoho marks as masked and the ones named like an identifier. */
-final class SensitiveFields {
+public final class SensitiveFields {
     private SensitiveFields() {}
 
     private static final Set<String> SENSITIVE = Set.of("account number", "account no", "policy number", "policy no",
@@ -16,7 +16,7 @@ final class SensitiveFields {
     }
 
     /** True when the scan masks this field: Zoho masks it, it holds an email or phone, or its name is sensitive. */
-    static boolean alwaysMasked(FieldMeta f) {
+    public static boolean alwaysMasked(FieldMeta f) {
         return f.masked() || "email".equalsIgnoreCase(f.dataType()) || "phone".equalsIgnoreCase(f.dataType()) || sensitiveName(f);
     }
 }

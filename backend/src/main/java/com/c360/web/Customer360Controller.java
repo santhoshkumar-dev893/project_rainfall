@@ -47,7 +47,7 @@ public class Customer360Controller {
                                 @RequestAttribute(Caller.ATTRIBUTE) Caller caller) {
         ownOrg(tenant, caller);
         if (!id.matches("\\d{1,25}")) throw new IllegalArgumentException("Bad record id");
-        return engine.build(tenant, id, crm.forCaller(caller));
+        return engine.build(tenant, id, crm.forCaller(caller), caller.userId());
     }
 
     @GetMapping("/ui-config")
@@ -109,7 +109,7 @@ public class Customer360Controller {
         admin(tenant, caller);
         var id = body == null ? null : body.customerId();
         if (id == null || !id.matches("\\d{1,25}")) throw new IllegalArgumentException("Bad record id");
-        return engine.build(setup.effectiveDraft(tenant), id, crm.forCaller(caller));
+        return engine.build(setup.effectiveDraft(tenant), id, crm.forCaller(caller), caller.userId());
     }
 
     @PostMapping("/setup/draft/validate")

@@ -7,6 +7,7 @@ import com.c360.model.Customer360;
 import com.c360.model.CustomerProfile;
 import com.c360.model.Holding;
 import com.c360.model.Insights;
+import com.c360.model.ProfileField;
 import com.c360.model.RelatedContact;
 import com.c360.model.SourceState;
 import com.c360.model.SourceStatus;
@@ -19,6 +20,7 @@ import com.c360.zoho.RowPage;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -59,14 +61,24 @@ public class Customer360Engine {
 
     /** crm reads with the caller's own token, so Zoho's own permissions still apply to every record. */
     public Customer360 build(String tenant, String customerId, CrmClient crm) {
-        return build(approvedPack(tenant), customerId, crm);
+        return build(approvedPack(tenant), customerId, crm, null);
+    }
+
+    /** As above; callerId (the Zoho user) lets the customer record's field list be cached for that user. */
+    public Customer360 build(String tenant, String customerId, CrmClient crm, String callerId) {
+        return build(approvedPack(tenant), customerId, crm, callerId);
     }
 
     /** Builds from the given pack as is (no APPROVED check), used for previews of a proposal. */
     public Customer360 build(DomainPack pack, String customerId, CrmClient crm) {
+        return build(pack, customerId, crm, null);
+    }
+
+    /** Builds from the given pack as is; a null callerId means the field list is read every time and never cached. */
+    public Customer360 build(DomainPack pack, String customerId, CrmClient crm, String callerId) {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(props.effectiveDeadlineMs());
         var tenant = pack.tenantId();
-        Future<CustomerProfile> profile = pool.submit(() -> limited(tenant, () -> profile(crm, pack, customerId)));
+        Future<CustomerProfile> profile = pool.submit(() -> limited(tenant, () -> profile(crm, pack, customerId, callerId, deadline)));
         var holdingReads = new ArrayList<Pending<Holding>>();
         for (var h : pack.holdings()) {
             holdingReads.add(new Pending<>(h.module() + "|" + h.relatedList(), "holdings", h.label(), h.module(),
@@ -199,16 +211,77 @@ public class Customer360Engine {
         return SourceState.SOURCE_ERROR;
     }
 
-    CustomerProfile profile(CrmClient crm, DomainPack pack, String id) {
+    CustomerProfile profile(CrmClient crm, DomainPack pack, String id, String callerId, long deadline) {
         var c = pack.customer();
-        var fields = String.join(",", c.fields().values());
-        var r = crm.getRecord(c.module(), id, fields).orElseThrow(() -> new CustomerNotFoundException(id));
+        // Besides the mapped header fields, the customer record's other showable fields are read for profile.fields.
+        var extra = ProfileFieldsBuilder.candidates(profileMetadata(crm, pack.tenantId(), c.module(), callerId, deadline));
+        var wanted = new LinkedHashSet<>(c.fields().values());
+        for (var cand : extra) {
+            if (wanted.size() >= ProfileFieldsBuilder.MAX_REQUESTED) break;
+            wanted.add(cand.api());
+        }
+        var r = crm.getRecord(c.module(), id, String.join(",", wanted)).orElseThrow(() -> new CustomerNotFoundException(id));
         java.util.function.Function<String, String> v = key -> {
             var field = c.fields().get(key);
             return field == null ? null : emit(pack, c.module(), field, r.get(field), false);
         };
+        List<ProfileField> fields = ProfileFieldsBuilder.build(pack, c.module(), extra, r);
         return new CustomerProfile(id, v.apply("displayName"), v.apply("organisation"), v.apply("segment"),
-                v.apply("email"), v.apply("phone"), v.apply("industry"), v.apply("owner"));
+                v.apply("email"), v.apply("phone"), v.apply("industry"), v.apply("owner"), fields);
+    }
+
+    /** The field list's own time allowance, so it can never use up the time the record read needs. */
+    private static final long FIELDS_BUDGET_NANOS = TimeUnit.SECONDS.toNanos(2);
+    private static final long FIELDS_TTL_NANOS = TimeUnit.MINUTES.toNanos(10);
+    private static final int FIELDS_CACHE_MAX = 200;
+    private record CachedFields(List<Map<String, Object>> fields, long expiresAt) {}
+    /**
+     * Field lists by tenant + module + caller. Keyed by caller because Zoho shows each user only the fields their
+     * profile allows, so one user's list must never decide which fields another user is asked for. Failures are not stored.
+     */
+    private final Map<String, CachedFields> fieldCache = new ConcurrentHashMap<>();
+
+    /**
+     * The customer module's field list, within its own small budget (the smaller of 2 seconds and what is left of the
+     * deadline). When it cannot be read in time, or fails, the header still loads and profile.fields stays empty:
+     * the extra fields are an addition, so they never fail the profile. Only the kind is logged.
+     */
+    private List<Map<String, Object>> profileMetadata(CrmClient crm, String tenant, String module, String callerId, long deadline) {
+        var key = callerId == null ? null : tenant + "|" + module + "|" + callerId;
+        var now = System.nanoTime();
+        if (key != null) {
+            var hit = fieldCache.get(key);
+            if (hit != null && hit.expiresAt() - now > 0) return hit.fields();
+        }
+        long budget = Math.min(FIELDS_BUDGET_NANOS, deadline - now);
+        if (budget <= 0) return List.of();
+        Future<List<Map<String, Object>>> read = pool.submit(() -> crm.fields(module));
+        try {
+            var fields = read.get(budget, TimeUnit.NANOSECONDS);
+            if (key != null) remember(key, fields);
+            return fields;
+        } catch (TimeoutException e) {
+            read.cancel(true);
+            log.warn("Profile fields not read: tenant={} module={} kind={}", tenant, module, e.getClass().getSimpleName());
+            return List.of();
+        } catch (ExecutionException e) {
+            log.warn("Profile fields not read: tenant={} module={} kind={}", tenant, module,
+                    (e.getCause() == null ? e : e.getCause()).getClass().getSimpleName());
+            return List.of();
+        } catch (InterruptedException e) {   // cancelled by the deadline: stop, do not carry on
+            read.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new CrmUpstreamException(CrmUpstreamException.Kind.ERROR);
+        }
+    }
+
+    private void remember(String key, List<Map<String, Object>> fields) {
+        var now = System.nanoTime();
+        if (fieldCache.size() >= FIELDS_CACHE_MAX) {
+            fieldCache.values().removeIf(c -> c.expiresAt() - now <= 0);
+            if (fieldCache.size() >= FIELDS_CACHE_MAX) fieldCache.keySet().stream().findFirst().ifPresent(fieldCache::remove);
+        }
+        fieldCache.put(key, new CachedFields(fields, now + FIELDS_TTL_NANOS));
     }
 
     private Read<Holding> readHoldings(String tenant, CrmClient crm, DomainPack pack, String id, DomainPack.HoldingSource h)
@@ -302,13 +375,23 @@ public class Customer360Engine {
      * The one place a CRM value becomes output. Every profile, holding and timeline value passes here, so a
      * masked field is masked everywhere; free text (scrub) also has identifiers hidden.
      */
-    private static String emit(DomainPack pack, String module, String field, Object raw, boolean scrub) {
+    static String emit(DomainPack pack, String module, String field, Object raw, boolean scrub) {
+        return emitValue(field != null && pack.maskedFields().contains(module + "." + field), raw, scrub);
+    }
+
+    /** The same masking for a caller that has already decided the field is masked (the mask floor can decide that too). */
+    static String emitValue(boolean masked, Object raw, boolean scrub) {
         var value = display(raw);
-        if (value != null && field != null && pack.maskedFields().contains(module + "." + field)) {
+        if (value != null && masked) {
+            // A masked date is not sent at all: its last characters would still show the month and day.
+            if (DATE_LIKE.matcher(value).matches()) return null;
             value = value.contains("@") ? Masking.email(value) : Masking.last4(value);
         }
         return scrub ? Masking.scrub(value) : value;
     }
+
+    private static final java.util.regex.Pattern DATE_LIKE =
+            java.util.regex.Pattern.compile("^\\d{1,4}[-/.]\\d{1,2}[-/.]\\d{1,4}([T ].*)?$");
 
     /** Lookups come back as {id, name}; show the name. */
     private static String display(Object o) {
