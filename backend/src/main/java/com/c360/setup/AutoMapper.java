@@ -21,8 +21,8 @@ import java.util.stream.Stream;
 import org.springframework.stereotype.Component;
 
 /**
- * Turns an org's schema into a proposed DomainPack: which module is the customer (a company when the org keeps
- * its records on Accounts, otherwise a person), which modules are
+ * Turns an org's schema into a proposed DomainPack: which module is the customer (a person, or a company when only
+ * the company has records of its own), which modules are
  * their holdings, which are interactions, what to mask and how to label it all.
  */
 @Component
@@ -51,7 +51,7 @@ public class AutoMapper {
         if ("Accounts".equals(customer.apiName())) {
             evidence.add("Company view, because holdings link to " + customer.label() + ". The customer module can be changed.");
         } else if (schema.module("Accounts") != null) {
-            evidence.add("Not " + schema.module("Accounts").label() + ": the records found do not hang off the company. The customer module can be changed.");
+            evidence.add("Not " + schema.module("Accounts").label() + ": the customer is treated as an individual. The customer module can be changed.");
         }
 
         var sources = sources(schema, customer, domain.domain());
@@ -169,17 +169,18 @@ public class AutoMapper {
     }
 
     /**
-     * The company (Accounts) when records that are holdings link to it, otherwise the person (Contacts). Domain
-     * modules count for more than sales modules: every org links Deals to companies, so when the loans or
-     * policies hang off people and the company only has sales records, the person stays the customer.
+     * The person (Contacts) by default: the customer is an individual. The company (Accounts) only when it has
+     * holdings and people have none, or when the domain modules (loans, policies) link to the company and not to
+     * people. Every org links Deals to both, so sales records alone never move the customer off the person.
      */
     private static ModuleMeta pickCustomer(OrgSchema schema, String domain) {
         var contacts = schema.module("Contacts");
         var accounts = schema.module("Accounts");
         if (accounts != null && (accounts.has("Account_Name") || accounts.has("Name"))) {
             var company = holdingModules(schema, accounts);
-            if (!company.isEmpty() && (contacts == null || hasDomainModule(company, domain)
-                    || !hasDomainModule(holdingModules(schema, contacts), domain))) {
+            var person = contacts == null ? List.<ModuleMeta>of() : holdingModules(schema, contacts);
+            if (!company.isEmpty() && (person.isEmpty()
+                    || hasDomainModule(company, domain) && !hasDomainModule(person, domain))) {
                 return accounts;
             }
         }

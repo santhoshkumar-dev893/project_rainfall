@@ -21,9 +21,9 @@ Spring Boot engine on Catalyst AppSail (backend)
 ```
 
 ## Company or person view
-The scan proposes **Accounts** as the customer when records with an amount (loans, policies, deals) link to it,
-and **Contacts** otherwise. Modules that are not sales modules weigh more: if the loans or policies hang off
-Contacts and Accounts only has Deals and the like, Contacts stays. The admin can switch with
+The customer is an individual by default: the scan proposes **Contacts** when records with an amount (loans,
+policies, deals) link to them. It proposes **Accounts** only when contacts have no such records, or when the
+loans or policies link to Accounts and not to Contacts. The admin can switch with
 `SET_CUSTOMER_MODULE`, which clears the header fields and re-points the scanned sources.
 
 For a company:

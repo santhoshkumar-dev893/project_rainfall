@@ -121,7 +121,7 @@ class EngineTest {
         assertThat(c360.timeline()).extracting("channel").containsExactly("MEETING");
     }
 
-    /** F5: the holding id and the timeline time go through the same masking as every other value. */
+    /** F5: the holding id is masked like every other value; a masked timeline time is not sent at all. */
     @Test
     void maskedHoldingIdAndTimelineTimeAreMaskedAtEmit() {
         var crm = new FakeCrm()
@@ -142,7 +142,7 @@ class EngineTest {
                 proposal.holdings(), proposal.timeline(), masks, proposal.layout(), proposal.evidence());
         var c360 = new Customer360Engine(store, PROPS).build(pack, "C7", crm);
         assertThat(c360.holdings()).singleElement().satisfies(h -> assertThat(h.id()).isEqualTo("****0123"));
-        assertThat(c360.timeline()).singleElement().satisfies(t -> assertThat(t.at()).isEqualTo("****5:30"));
+        assertThat(c360.timeline()).singleElement().satisfies(t -> assertThat(t.at()).isNull());  // part of a date is still the date, so none of it is sent
     }
 
     /** F6: a legacy approve body with null lists and a null layout still gives a working 360. */

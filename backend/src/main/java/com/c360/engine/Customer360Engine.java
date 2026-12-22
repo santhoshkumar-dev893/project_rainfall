@@ -279,7 +279,10 @@ public class Customer360Engine {
                     Comparator.nullsLast(Comparator.reverseOrder()))).toList();
             var out = new ArrayList<TimelineEvent>();
             for (var r : sorted) {
-                out.add(new TimelineEvent(emit(pack, t.module(), t.timeField(), r.get(t.timeField()), false), t.channel(),
+                // A masked time is not sent at all: the last characters of a date still show the month and day.
+                var at = pack.maskedFields().contains(t.module() + "." + t.timeField()) ? null
+                        : emit(pack, t.module(), t.timeField(), r.get(t.timeField()), false);
+                out.add(new TimelineEvent(at, t.channel(),
                         t.kindField() == null ? null : emit(pack, t.module(), t.kindField(), r.get(t.kindField()), false),
                         emit(pack, t.module(), t.summaryField(), r.get(t.summaryField()), true)));
             }

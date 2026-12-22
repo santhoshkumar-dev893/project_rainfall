@@ -150,6 +150,14 @@ class CompanyViewTest {
         assertThat(pack.layout().toString()).doesNotContain("contacts-list").doesNotContain("Company");
     }
 
+    /** The customer is a person unless only the company has records, so records on both mean Contacts. */
+    @Test
+    void prefersTheIndividualWhenBothHaveDomainRecords() {
+        var crm = bankingOrg().module("Retail_Loans", "Retail Loans", lookup("Borrower", "Borrower", "Contacts"),
+                f("Outstanding_Amount", "Outstanding Amount", "currency"), f("EMI", "EMI", "currency"));
+        assertThat(propose(crm).customer().module()).isEqualTo("Contacts");
+    }
+
     // ---- templates
 
     @Test
@@ -213,7 +221,7 @@ class CompanyViewTest {
     void genericOrgGetsNoConcepts() {
         var pack = propose(genericOrg());
         assertThat(pack.domain()).isEqualTo("generic");
-        assertThat(pack.customer().module()).isEqualTo("Accounts");
+        assertThat(pack.customer().module()).isEqualTo("Contacts");
         assertThat(pack.holdings()).singleElement().satisfies(h -> assertThat(h.concept()).isNull());
     }
 
