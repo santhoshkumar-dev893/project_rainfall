@@ -1,5 +1,7 @@
 package com.c360.setup;
 
+import com.c360.engine.ChartSpecValidator;
+import com.c360.pack.ChartHint;
 import com.c360.pack.DomainPack;
 import com.c360.setup.OrgSchema.FieldMeta;
 import com.c360.setup.OrgSchema.ModuleMeta;
@@ -86,6 +88,27 @@ public class ConfigValidator {
             optional(m, c.roleField(), w + ".roleField", errors);
             // No locked() check: every contact value is text, so a masked field is simply shown masked.
             path(schema, customerMeta, customerModule, c.module(), c.relatedList(), w, errors, warnings);
+        }
+
+        // An accepted AI chart hint may only name a source and fields of this pack, and never a masked field.
+        var raw = pack.layout() != null && pack.layout().get(ChartHint.KEY) instanceof List<?> l ? l.size() : 0;
+        var hints = ChartHint.from(pack.layout());
+        if (raw > hints.size()) {
+            errors.add(new Issue("layout.chartHints", "A chart hint is malformed, repeated or over the limit of " + ChartHint.MAX + "."));
+        }
+        var allowed = hints.isEmpty() || pack.holdings() == null || pack.timeline() == null
+                ? new ChartSpecValidator.Allowed(java.util.Map.of(), masked) : ChartSpecValidator.Allowed.fromPack(pack);
+        for (var hint : hints) {
+            var w = "layout.chartHints[" + hint.id() + "]";
+            var module = hint.sourceId().contains("|") ? hint.sourceId().substring(0, hint.sourceId().indexOf('|')) : hint.sourceId();
+            var named = new ArrayList<>(hint.fields());
+            if (hint.measure() != null) named.add(hint.measure());
+            // The mask floor counts too, so a hint cannot name a field the scan always masks.
+            named.stream().filter(f -> floor.contains(module + "." + f))
+                    .forEach(f -> errors.add(new Issue(w, "Field " + f + " is masked; a chart hint cannot use it.")));
+            var problem = ChartSpecValidator.checkAgainstPack(
+                    new ChartSpecValidator.Proposal(hint.kind(), hint.sourceId(), hint.fields(), hint.measure(), 1, 0), allowed);
+            if (problem != null && errors.stream().noneMatch(i -> i.where().equals(w))) errors.add(new Issue(w, "The chart hint is not valid: " + problem + "."));
         }
 
         for (var entry : floor) {

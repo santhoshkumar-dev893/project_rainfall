@@ -65,7 +65,7 @@ Amounts are never charted or added across currencies or across sources, and a ma
 tabulated. The widget draws `donut`, `bar`, `column`, `line` (SVG, no libraries) and `table`; an older response with
 only `bar` and `column` still renders, and a donut that could not be drawn honestly is drawn as bars.
 
-`engine/ChartSpecValidator.java` is the check for a layout proposed from outside (a later AI step, not built yet).
+`engine/ChartSpecValidator.java` is the check for a layout proposed from outside (the AI step, see "AI layout suggestions").
 It takes the proposal (kind, source id, fields, measure, series, categories), the same statistics and the pack's
 mapped, non-masked fields, and returns accepted or rejected with a reason per proposal. It rejects an unknown kind,
 a source or field not in the pack, a masked field, too many series or slices, a donut on negative, zero-total or
@@ -75,6 +75,74 @@ Counts are taken from the statistics, not from the proposal, and a named measure
 statistics (no measure means the record count). A donut is accepted only for categories of one measure. The
 cross-source amounts chart and the all-sources activity chart use source id `*`, which a proposal cannot name, so
 only per-source charts (such as records by status or type) can be proposed.
+
+## AI layout suggestions (optional, advisory, not yet tested against a live endpoint)
+
+At scan time the server can ask a language model (GLM-4.7-Flash on Catalyst QuickML LLM Serving) which chart or table
+suits each mapped source. It is advisory: the model proposes, the rules and the validator check, an admin accepts, and
+the rules stay the fallback. With AI off (the default), or on any failure, everything works exactly as without it.
+
+**Status.** Built and tested only against a fake model and a local stub HTTP server. It has not been called against a
+live QuickML endpoint, so the request and reply shapes below are taken from the console's sample, not from a real run.
+
+**What is sent** (one prompt per scan): module and field API names of the sources the pack mapped, field types, how
+many options a picklist has (a number), whether the org's currency is single or mixed, which concepts the pack mapped
+(loans, policies, ...), and the domain name. Names are cleaned to printable characters, cut at 80 characters and put in
+a JSON data block; the fixed instruction tells the model that names are data and never instructions.
+
+**What is never sent:** record values, picklist option text, field labels, customer ids, masked fields (the pack's masks,
+Zoho's own masking, identifier-like names such as account or policy numbers, email and phone fields, and fields Zoho's AI
+governance keeps from external models), and the masked reference field of a holding. The scan reads no records, so there
+are no record counts or distinct-value counts either; the prompt carries only what the schema scan already knows.
+
+**Settings** (environment variables; the advisor is on only when `C360_AI_ENABLED=true` and every needed one is set,
+otherwise nothing is ever sent):
+
+| Variable | Meaning | Secret |
+|---|---|---|
+| C360_AI_ENABLED | `true` to turn it on (default `false`) | no |
+| C360_QUICKML_URL | the endpoint's generate URL; https only, no user info, never redirected | no |
+| C360_QUICKML_ENVIRONMENT | `Development` (default) or `Production` | no |
+| C360_QUICKML_CATALYST_ORG | the Catalyst org id sent as `CATALYST-ORG` | no |
+| C360_QUICKML_ENDPOINT_KEY | sent as `x-quickml-endpoint-key` | yes |
+| C360_QUICKML_CLIENT_ID | Self Client id | no |
+| C360_QUICKML_CLIENT_SECRET | Self Client secret | yes |
+| C360_QUICKML_REFRESH_TOKEN | Self Client refresh token for the QuickML scope; exchanged at `ZOHO_ACCOUNTS_URL/oauth/v2/token` and cached until a minute before it expires | yes |
+
+Set the secrets as Catalyst secrets or in a local `.env`; only the two non-secret names with safe defaults are listed in
+`app-config.example.json`. The request is one `POST` of `{"prompt": "..."}` with the headers `Content-Type`,
+`Authorization: Zoho-oauthtoken <access token>`, `Environment`, `x-quickml-endpoint-key` and `CATALYST-ORG`; the text is
+read from `data[0].data`. The endpoint's saved configuration fixes the system instructions, temperature and token
+limit, so the call carries only the prompt. The URL comes from configuration only, never from a request.
+
+**Flow.** `AiBriefBuilder` builds the prompt, `QuickMlAdvisor` calls the model, `AiProposalParser` reads the reply
+strictly (one code fence stripped; at most 8 proposals, 4 fields each, names up to 80 characters, a reply up to 20,000
+characters; unknown kinds, unknown keys and anything off-schema are dropped), and each proposal is judged by
+`ChartSpecValidator` against the pack. The draft view (`GET /setup/draft`) gains `aiSuggestions`:
+`{state: off|ok|failed|skipped, generatedAt, accepted: [{id, proposal, verdict}], rejected: [{proposal, reason}], note}`.
+A proposal is accepted at scan time when it names a known kind, a source of the pack and mapped, unmasked fields; the
+statistics part of the check (donut slices, time buckets, mixed currency) runs when a chart is drawn, because no record
+is read at scan time.
+
+**Accepting.** The override op `{"op": "ACCEPT_CHART_HINT", "suggestionId": "<id>"}` stores one accepted suggestion as a
+chart hint in the draft's effective pack (`layout.chartHints`, at most 4). The server resolves the id itself and ignores
+any hint a client sends, and it checks the suggestion again against the draft. A hint changes nothing until the draft is
+published. At view time a hint is used only if `ChartSpecValidator` passes it against the live statistics; then the
+chart of that source takes the hinted kind (a donut, bar or table), or one more chart is added for another source (at
+most four charts in all). Otherwise the rules decide. Only a status or type field of a holding source, counted by record,
+has statistics today, so a hint for a time chart or a timeline source is rejected at view time and the rules decide.
+Publish (and the validate call) reject a hint that names a source or field not in the pack, a masked field or an
+unknown kind. `GET /ui-config` never returns `chartHints`.
+
+**Failure behaviour.** The call has a timeout (`timeout-ms`, default 8000, never more than 10000). An org gets at most 20
+calls per UTC day (`daily-cap`). After 3 failures in a row (`breaker-failures`) all calls pause for 10 minutes
+(`breaker-pause-seconds`); one failure after the pause pauses them again. A timeout, an error, a refusal, a garbage reply
+or any exception gives `aiSuggestions.state = "failed"` (or `skipped` for the cap and the pause) and leaves the scan,
+the draft, the validation and the pack exactly as without AI. The scan still respects its own cooldown, and the model is
+called once per scan.
+
+**Logging.** Only tenant, sizes, counts, latency and the error kind are logged. The prompt, the reply, the endpoint
+key, the token and the Self Client secret are never logged and never put in an error message.
 
 ## Domain templates
 `setup/DomainTemplates.java` holds the banking (accounts, loans, cards, deposits, applications) and insurance
@@ -117,6 +185,9 @@ Environment variables. On Catalyst they go in `app-config.json` (see below), bec
 | C360_ALLOWED_ORIGINS | everywhere | origins the widget is served from (CORS) |
 | ZOHO_CLIENT_ID / _SECRET / _REFRESH_TOKEN | local `.env` only | Self Client, read-only scopes |
 | C360_DEV_ORG | local `.env` only | your CRM org id |
+| C360_AI_ENABLED | everywhere | `false` (default); `true` turns AI layout suggestions on, see below |
+| C360_QUICKML_ENVIRONMENT | everywhere | `Development` (default) or `Production` |
+| C360_QUICKML_URL, _ENDPOINT_KEY, _CATALYST_ORG, _CLIENT_ID, _CLIENT_SECRET, _REFRESH_TOKEN | Catalyst secrets / local `.env` only | AI settings, see below; never put these in `app-config.example.json` |
 
 Run locally: fill `backend/.env` from `.env.example`, then `./run-local.sh` (dev mode) and
 `./scan.sh <ORG> <recordId>` to scan, approve and fetch one 360.
@@ -162,6 +233,10 @@ never touched by a scan, an override or a discard.
 
 `GET /ui-config` also returns `configVersion`, the live version number.
 
+**Draft view, AI (additive).** `GET /setup/draft` and the override response also carry `aiSuggestions` (see "AI layout
+suggestions"); it reads `{"state": "off", ...}` when AI is off. The override op `ACCEPT_CHART_HINT` takes a
+`suggestionId`.
+
 **Customer 360 response, `profile.fields` (additive).** `GET /customers/{id}/360` and the draft preview now also carry
 `profile.fields`: a list of `{key, label, value, group, type, masked}` built from the customer record's own fields, read
 from the CRM's field list at request time (so any org's fields appear without a setup step). Noise and unsupported types
@@ -180,7 +255,8 @@ refused keeps its tab and says so. Role views and actions are not part of it yet
 
 Override ops: `DISABLE_SOURCE`, `ENABLE_SOURCE`, `SET_FIELD` (role `nameField|valueField|statusField|typeField|refField|timeField|summaryField|kindField`),
 `SET_LABEL`, `SET_CUSTOMER_FIELD` (role `displayName|organisation|segment|email|phone|industry|owner`), `SET_CUSTOMER_MODULE`
-(clears the customer fields so they are picked again, and re-points the scanned sources at the new module), `ADD_HOLDING`, `ADD_TIMELINE`, `ADD_MASK`, `REMOVE_MASK`.
+(clears the customer fields so they are picked again, and re-points the scanned sources at the new module), `ADD_HOLDING`, `ADD_TIMELINE`, `ADD_MASK`, `REMOVE_MASK`,
+`ACCEPT_CHART_HINT` (`suggestionId` of an accepted AI suggestion).
 The contacts source also takes `SET_FIELD` (role `nameField|emailField|phoneField|roleField`), `SET_LABEL` and enable or disable.
 A source id is `module|relatedList` (the related list may be `lookup:<Field>`). An override whose target is gone
 after a re-scan is kept and shown as a warning.
@@ -217,5 +293,6 @@ vocabulary to `DomainDetector.VOCAB` and its wording to `Layouts.WORDS`; add con
 - Per-tenant OAuth: each installing org gets its own token (today one org's token from app-config.json).
 - Verify the tenant from a signed token, and allow setup endpoints for CRM admins only.
 - Admin editing of the proposal (the approve endpoint already accepts an edited pack).
-- Optional AI step for orgs where the rules are unsure, sending only fields Zoho's AI governance allows.
+- AI layout suggestions: test against a live QuickML endpoint, then the admin approval screen (phase 5) and storing suggestions and
+  hints beyond memory (phase 6). Suggestions are kept in memory per org and are lost on restart; accepted hints are kept with the draft.
 - Package as a Zoho Marketplace extension (Zoho Developer Console / Sigma).

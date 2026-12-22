@@ -124,7 +124,9 @@ public class Customer360Engine {
         var timeline = events.stream()
                 .sorted(Comparator.comparing(TimelineEvent::at, Comparator.nullsLast(Comparator.reverseOrder())))
                 .limit(TIMELINE_LIMIT).toList();
-        Insights insights = InsightsBuilder.build(pack.maskedFields(), holdingData, timelineData, java.time.LocalDate.now());
+        var hints = com.c360.pack.ChartHint.from(pack.layout());
+        Insights insights = InsightsBuilder.build(pack.maskedFields(), holdingData, timelineData, java.time.LocalDate.now(), hints,
+                hints.isEmpty() ? null : ChartSpecValidator.Allowed.fromPack(pack));
         return new Customer360(pack.domain(), who, holdings, timeline, insights, sources, contacts);
     }
 

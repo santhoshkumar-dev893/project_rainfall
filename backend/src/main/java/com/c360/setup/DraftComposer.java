@@ -1,5 +1,6 @@
 package com.c360.setup;
 
+import com.c360.pack.ChartHint;
 import com.c360.pack.ConfigOp;
 import com.c360.pack.DomainPack;
 import com.c360.pack.DomainPack.ContactSource;
@@ -59,6 +60,7 @@ final class DraftComposer {
         final Map<String, String> customerFields = new LinkedHashMap<>();
         final List<Src> sources = new ArrayList<>();
         final List<ConfigOp> maskOps = new ArrayList<>();
+        final Map<String, ChartHint> hints = new LinkedHashMap<>();   // accepted AI suggestions, by id
     }
 
     /** Ops at index strictFrom or later throw IllegalArgumentException when they cannot apply. */
@@ -145,10 +147,17 @@ final class DraftComposer {
         }
         var customer = generated.customer() == null && st.customerModule == null ? null
                 : new CustomerSource(st.customerModule, Collections.unmodifiableMap(new LinkedHashMap<>(st.customerFields)));
+        var layout = Layouts.forDomain(generated.domain(), holdings, st.customerModule, contacts);
+        if (!st.hints.isEmpty()) {
+            // Accepted AI suggestions ride along in the layout as hints. They change nothing until published, and the
+            // engine uses one only when the validator agrees with the live data; publish rejects a bad one.
+            var withHints = new LinkedHashMap<String, Object>(layout);
+            withHints.put(ChartHint.KEY, st.hints.values().stream().map(ChartHint::toMap).toList());
+            layout = Collections.unmodifiableMap(withHints);
+        }
         var pack = new DomainPack(generated.tenantId(), generated.domain(), generated.confidence(), DomainPack.Status.PROPOSED,
                 customer, List.copyOf(holdings), List.copyOf(timeline), Collections.unmodifiableSet(masks),
-                Layouts.forDomain(generated.domain(), holdings, st.customerModule, contacts), generated.evidence(),
-                List.copyOf(contacts));
+                layout, generated.evidence(), List.copyOf(contacts));
         return new Effective(pack, List.copyOf(sources), Collections.unmodifiableSet(floor), List.copyOf(warnings), List.copyOf(errors));
     }
 
@@ -273,6 +282,12 @@ final class DraftComposer {
             case "ADD_MASK", "REMOVE_MASK" -> {
                 if (op.field() == null || !op.field().matches("[^.\\s]+\\.[^.\\s]+")) return "field must look like Module.Field";
                 st.maskOps.add(op);
+            }
+            case "ACCEPT_CHART_HINT" -> {
+                var h = op.hint();
+                if (h == null || !h.wellFormed()) return "the chart hint is missing or incomplete";
+                if (st.hints.size() >= ChartHint.MAX && !st.hints.containsKey(h.id())) return "at most " + ChartHint.MAX + " chart hints";
+                st.hints.put(h.id(), h);
             }
             default -> { return "unknown op " + op.op(); }
         }

@@ -55,6 +55,7 @@ public class Customer360Controller {
         ownOrg(tenant, caller);
         var layout = engine.approvedPack(tenant).layout();
         var out = new LinkedHashMap<String, Object>(layout == null ? Map.<String, Object>of() : layout);
+        out.remove(com.c360.pack.ChartHint.KEY);   // admin-side hints; the widget gets drawn charts, never the hints
         var version = setup.liveVersion(tenant);
         out.put("configVersion", version == null ? 0 : version);
         return out;

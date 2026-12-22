@@ -87,8 +87,14 @@ public final class ChartSpecValidator {
         return out;
     }
 
-    /** The reason to reject, or null when the proposal is fine. */
-    private static String check(Proposal p, List<Stats> stats, Allowed allowed) {
+    /**
+     * Only the part of the check that needs no statistics: a known kind, a source of the pack, fields that are mapped
+     * and not masked. Null when the proposal passes. A proposal made before any record is read (at scan time) is
+     * judged with this; the statistics part runs when a chart is drawn.
+     */
+    public static String checkAgainstPack(Proposal p, Allowed allowed) { return structure(p, allowed); }
+
+    private static String structure(Proposal p, Allowed allowed) {
         if (p == null) return "empty proposal";
         if (p.kind() == null || !KINDS.contains(p.kind())) return "unknown chart kind";
         var mapped = allowed.fieldsBySource().get(p.sourceId());
@@ -103,6 +109,15 @@ public final class ChartSpecValidator {
             if (allowed.masked().contains(module + "." + f)) return "field " + f + " is masked";
             if (!mapped.contains(f)) return "field " + f + " is not mapped in the pack";
         }
+        return null;
+    }
+
+    /** The reason to reject, or null when the proposal is fine. */
+    private static String check(Proposal p, List<Stats> stats, Allowed allowed) {
+        var problem = structure(p, allowed);
+        if (problem != null) return problem;
+        var fields = p.fields();
+        var module = p.sourceId().contains("|") ? p.sourceId().substring(0, p.sourceId().indexOf('|')) : p.sourceId();
         var s = statsFor(p, module, fields.stream().map(f -> module + "." + f).toList(), stats);
         if (s == null) return "no statistics cover this source, these fields and this measure";
         if (s.mixedCurrency() || s.state() == State.MIXED_CURRENCY) return "never charted across different currencies";

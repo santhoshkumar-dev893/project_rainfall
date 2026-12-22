@@ -25,6 +25,24 @@ c360:
   dev-org: ${C360_DEV_ORG:}
   scan-cooldown-seconds: 60
   max-tenants: 1000
+  # Optional AI layout suggestions (Catalyst QuickML). Off unless C360_AI_ENABLED=true AND every setting below is set;
+  # otherwise nothing is ever sent. The secrets (endpoint key, client secret, refresh token) come from Catalyst secrets
+  # or a local .env, never from this file. See "AI layout suggestions" in the README.
+  ai:
+    enabled: ${C360_AI_ENABLED:false}
+    quickml-url: ${C360_QUICKML_URL:}
+    endpoint-key: ${C360_QUICKML_ENDPOINT_KEY:}
+    catalyst-org: ${C360_QUICKML_CATALYST_ORG:}
+    environment: ${C360_QUICKML_ENVIRONMENT:Development}
+    client-id: ${C360_QUICKML_CLIENT_ID:}
+    client-secret: ${C360_QUICKML_CLIENT_SECRET:}
+    refresh-token: ${C360_QUICKML_REFRESH_TOKEN:}
+    # The scan never waits longer than this for the model (capped at 10000), and each org gets this many calls a day
+    timeout-ms: 8000
+    daily-cap: 20
+    # After this many failures in a row all calls pause for breaker-pause-seconds
+    breaker-failures: 3
+    breaker-pause-seconds: 600
 
 management:
   endpoints.web.exposure.include: health

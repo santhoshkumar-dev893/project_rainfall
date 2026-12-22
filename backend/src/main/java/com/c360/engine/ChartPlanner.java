@@ -87,20 +87,28 @@ public final class ChartPlanner {
     public static List<Chart> plan(List<Stats> stats, Set<String> masked) { return plan(stats, masked, TOP_N); }
 
     /** topN is limited to 1..{@link #MAX_TOP_N}. At most {@link #MAX_CHARTS} charts are returned, in the order given. */
-    public static List<Chart> plan(List<Stats> stats, Set<String> masked, int topN) {
+    public static List<Chart> plan(List<Stats> stats, Set<String> masked, int topN) { return plan(stats, masked, topN, Map.of()); }
+
+    /**
+     * forcedKinds maps a statistics id to a kind an admin chose (an accepted AI hint that the validator has already
+     * passed against these statistics). The kind is used only for a category chart whose data still supports it;
+     * otherwise the rules above decide, exactly as without a hint.
+     */
+    public static List<Chart> plan(List<Stats> stats, Set<String> masked, int topN, Map<String, String> forcedKinds) {
         var hidden = masked == null ? Set.<String>of() : masked;
         int n = Math.max(1, Math.min(MAX_TOP_N, topN));
+        var forced = forcedKinds == null ? Map.<String, String>of() : forcedKinds;
         var out = new ArrayList<Chart>();
         if (stats != null) {
             for (var s : stats) {
                 if (out.size() >= MAX_CHARTS) break;
-                out.add(planOne(s, hidden, n));
+                out.add(planOne(s, hidden, n, forced.get(s.id())));
             }
         }
         return List.copyOf(out);
     }
 
-    private static Chart planOne(Stats s, Set<String> masked, int topN) {
+    private static Chart planOne(Stats s, Set<String> masked, int topN, String forcedKind) {
         // A masked source field wins over everything: no point, label or column name from it is passed on.
         if (s.fields().stream().anyMatch(masked::contains)) {
             return result(s, defaultKind(s), State.HIDDEN, false, List.of(), List.of(),
@@ -123,7 +131,7 @@ public final class ChartPlanner {
         return switch (s.shape()) {
             case SOURCES -> sources(s);
             case TIME -> time(s);
-            case CATEGORY -> category(s, topN);
+            case CATEGORY -> category(s, topN, forcedKind);
         };
     }
 
@@ -158,13 +166,28 @@ public final class ChartPlanner {
                 "Values over " + MIN_BUCKETS + " to " + (LINE_POINTS - 1) + " time buckets read best as columns.", s.notes(), s.currency());
     }
 
-    private static Chart category(Stats s, int topN) {
+    private static final String CHOSEN = "Chosen by an admin from an AI suggestion; the data supports it.";
+
+    private static Chart category(Stats s, int topN, String forcedKind) {
         var sorted = s.points().stream().sorted(Comparator.comparing(Point::value, Comparator.reverseOrder())).toList();
         int n = sorted.size();
         if (s.rows() < MIN_ROWS) {
             return table(s, fold(sorted, topN), "Fewer than " + MIN_ROWS + " records do not make a shape, so they are listed.");
         }
         boolean wholeShare = !s.hasNegative() && s.sum().signum() > 0;
+        if (forcedKind != null) {
+            // Defence in depth: the validator has already agreed, but a kind the data cannot honestly show is never drawn.
+            switch (forcedKind) {
+                case "donut" -> {
+                    if (n >= 2 && n <= DONUT_MAX && wholeShare) {
+                        return result(s, "donut", State.OK, s.partial(), sorted, List.of(), CHOSEN, s.notes(), s.currency());
+                    }
+                }
+                case "bar" -> { return result(s, "bar", State.OK, s.partial(), fold(sorted, topN), List.of(), CHOSEN, s.notes(), s.currency()); }
+                case "table" -> { return table(s, fold(sorted, topN), CHOSEN); }
+                default -> { }
+            }
+        }
         if (n <= DONUT_MAX) {
             if (wholeShare) {
                 return result(s, "donut", State.OK, s.partial(), sorted, List.of(),

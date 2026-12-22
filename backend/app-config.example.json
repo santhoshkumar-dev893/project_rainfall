@@ -10,6 +10,8 @@
   },
   "env_variables": {
     "ZOHO_API_BASE": "https://www.zohoapis.in/crm/v8",
-    "C360_ALLOWED_ORIGINS": "https://*.zoho.in,https://*.zohoplatform.com"
+    "C360_ALLOWED_ORIGINS": "https://*.zoho.in,https://*.zohoplatform.com",
+    "C360_AI_ENABLED": "false",
+    "C360_QUICKML_ENVIRONMENT": "Development"
   }
 }

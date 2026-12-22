@@ -1,7 +1,11 @@
 package com.c360.setup;
 
+import com.c360.ai.AiLayoutService;
+import com.c360.ai.AiSuggestions;
 import com.c360.config.C360Properties;
+import com.c360.engine.ChartSpecValidator;
 import com.c360.engine.SetupRequiredException;
+import com.c360.pack.ChartHint;
 import com.c360.pack.AuditEntry;
 import com.c360.pack.ConfigHead;
 import com.c360.pack.ConfigOp;
@@ -31,6 +35,7 @@ import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 @Service
@@ -45,10 +50,20 @@ public class SetupService {
     private final ConfigValidator validator = new ConfigValidator();
     private final int cooldownSeconds;
     private final Map<String, Instant> lastScan = new ConcurrentHashMap<>();
+    private final AiLayoutService ai;
+    /** The latest AI suggestions per org, from its last scan (in memory, like the packs; storage is a later step). */
+    private final Map<String, AiSuggestions> suggestions = new ConcurrentHashMap<>();
 
+    /** Without AI: every draft says its suggestions are off and the rules decide. */
     public SetupService(SchemaScanner scanner, AutoMapper mapper, PackStore packs, C360Properties props) {
+        this(scanner, mapper, packs, props, AiLayoutService.off());
+    }
+
+    @Autowired
+    public SetupService(SchemaScanner scanner, AutoMapper mapper, PackStore packs, C360Properties props, AiLayoutService ai) {
         this.scanner = scanner; this.mapper = mapper; this.packs = packs; this.config = packs.config();
         this.cooldownSeconds = props.scanCooldownSeconds();
+        this.ai = ai;
     }
 
     public DomainPack scan(String tenant, CrmClient crm) { return scan(tenant, crm, SYSTEM); }
@@ -70,7 +85,42 @@ public class SetupService {
         var draft = config.saveGenerated(tenant, proposal, schema);
         audit(tenant, actor, "SCAN", "modules=" + schema.modules().size() + " draftRevision=" + draft.revision());
         log.info("setup.scan tenant={} actor={} draftRevision={}", tenant, actor, draft.revision());
+        // Advisory only and last: the draft is already stored, and a failure here changes nothing that was stored.
+        suggestions.put(tenant, suggest(tenant, schema, draft));
         return proposal;
+    }
+
+    /** One AI pass over the new draft. Never throws, and never waits longer than the advisor's timeout. */
+    private AiSuggestions suggest(String tenant, OrgSchema schema, DraftState draft) {
+        try {
+            return ai.suggest(tenant, schema, compose(draft).pack());
+        } catch (RuntimeException e) {
+            log.warn("setup.ai tenant={} failed kind={}", tenant, e.getClass().getSimpleName());
+            return AiSuggestions.failed(Instant.now().toString(), "The suggestion step failed.");
+        }
+    }
+
+    private AiSuggestions suggestionsOf(String tenant) {
+        var s = suggestions.get(tenant);
+        if (s != null) return s;
+        return "off".equals(ai.status()) ? AiSuggestions.off()
+                : AiSuggestions.skipped(null, "No suggestions for this draft yet. Scan again to get some.");
+    }
+
+    /**
+     * ACCEPT_CHART_HINT arrives with a suggestion id only. The hint stored is the server's own accepted suggestion,
+     * checked again against today's draft, so a client can never supply the field names of a hint.
+     */
+    private ConfigOp resolve(String tenant, DraftState d, ConfigOp op) {
+        if (!"ACCEPT_CHART_HINT".equals(op.op())) return op;
+        var id = op.suggestionId();
+        if (id == null || id.isBlank()) throw new IllegalArgumentException("suggestionId is required");
+        var found = suggestionsOf(tenant).accepted().stream().filter(a -> a.id().equals(id)).findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("Unknown suggestion. Scan again to get fresh ones."));
+        var p = found.proposal();
+        var problem = ChartSpecValidator.checkAgainstPack(p.toSpec(), ChartSpecValidator.Allowed.fromPack(compose(d).pack()));
+        if (problem != null) throw new IllegalArgumentException("That suggestion no longer fits the draft: " + problem + ".");
+        return ConfigOp.acceptChartHint(id, new ChartHint(id, p.sourceId(), p.kind(), p.fields(), p.measure(), p.reason()));
     }
 
     /** The draft as it would go live (generated + overrides) if there is one, otherwise the live pack. */
@@ -99,7 +149,7 @@ public class SetupService {
         var d = draft(tenant);
         if (d.revision() != revision) throw stale();
         var all = new ArrayList<>(d.ops());
-        all.addAll(ops);
+        ops.forEach(op -> all.add(resolve(tenant, d, op)));
         DraftComposer.compose(d.generated(), d.schema(), all, d.ops().size());   // 400 before anything is stored
         DraftState saved;
         try {
@@ -220,8 +270,8 @@ public class SetupService {
         var timeline = base.timeline() == null ? List.<DomainPack.TimelineSource>of() : base.timeline();
         var domain = base.domain() != null ? base.domain() : proposal.domain();
         var contacts = base.contacts();
-        var layout = base.layout() != null ? base.layout() : Layouts.forDomain(domain, holdings,
-                base.customer() == null ? null : base.customer().module(), contacts);
+        var layout = carryHints(base.layout() != null ? base.layout() : Layouts.forDomain(domain, holdings,
+                base.customer() == null ? null : base.customer().module(), contacts), proposal.layout());
         // An edit can change the customer module or add contacts, so floor the modules it ends up reading.
         floor.addAll(DraftComposer.typedFloor(schema, modulesOf(base)));
         masked.addAll(floor);
@@ -235,6 +285,18 @@ public class SetupService {
     }
 
     // ---- internals
+
+    /**
+     * Chart hints reach a published pack only through ACCEPT_CHART_HINT, which the server resolves itself. A layout
+     * sent by a client therefore loses its chartHints, and the hints of the composed draft (proposal) are put back.
+     */
+    private static Map<String, Object> carryHints(Map<String, Object> layout, Map<String, Object> composed) {
+        var out = new java.util.LinkedHashMap<String, Object>(layout);
+        out.remove(ChartHint.KEY);
+        var hints = ChartHint.from(composed);
+        if (!hints.isEmpty()) out.put(ChartHint.KEY, hints.stream().map(ChartHint::toMap).toList());
+        return out;
+    }
 
     private long headRevision(String tenant) { return config.head(tenant).map(ConfigHead::revision).orElse(0L); }
 
@@ -290,7 +352,7 @@ public class SetupService {
                 validation(d, eff),
                 eff.sources().stream().map(s -> new SourceView(s.id(), s.kind(), s.module(), s.label(), s.enabled(),
                         DomainTemplates.label(s.concept()))).toList(),
-                List.copyOf(eff.floor()), liveVersion(pack.tenantId()));
+                List.copyOf(eff.floor()), liveVersion(pack.tenantId()), suggestionsOf(pack.tenantId()));
     }
 
     private static SchemaView schemaView(OrgSchema schema, DomainPack pack) {

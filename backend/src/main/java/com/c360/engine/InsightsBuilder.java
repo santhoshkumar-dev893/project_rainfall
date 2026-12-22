@@ -12,6 +12,7 @@ import com.c360.model.Insights.State;
 import com.c360.model.SourceState;
 import com.c360.model.SourceStatus;
 import com.c360.model.TimelineEvent;
+import com.c360.pack.ChartHint;
 import com.c360.pack.DomainPack.HoldingSource;
 import com.c360.pack.DomainPack.TimelineSource;
 import java.math.BigDecimal;
@@ -46,6 +47,17 @@ final class InsightsBuilder {
     private static final Set<String> RENEWABLE = Set.of("renewals", "policies");
 
     static Insights build(Set<String> masked, List<HoldingData> holdings, List<TimelineData> timeline, LocalDate today) {
+        return build(masked, holdings, timeline, today, List.of(), null);
+    }
+
+    /**
+     * hints are the admin's accepted AI suggestions. Each is judged by {@link ChartSpecValidator} against the
+     * statistics computed here from the rows already fetched; one that passes sets the kind of its chart (or adds
+     * one more chart for another source), and one that fails changes nothing, so the rules decide. allowed is the
+     * pack's mapped, non-masked fields; with no hints it is not needed.
+     */
+    static Insights build(Set<String> masked, List<HoldingData> holdings, List<TimelineData> timeline, LocalDate today,
+                          List<ChartHint> hints, ChartSpecValidator.Allowed allowed) {
         Set<String> hidden = masked == null ? Set.of() : masked;
         var kpis = new ArrayList<Kpi>();
         for (var d : holdings) {
@@ -58,7 +70,61 @@ final class InsightsBuilder {
         var breakdown = breakdown(hidden, holdings);
         if (breakdown != null) stats.add(breakdown);
         if (!timeline.isEmpty()) stats.add(activity(hidden, timeline, today));
-        return new Insights(List.copyOf(kpis), ChartPlanner.plan(stats, hidden));
+        var forced = hints == null || hints.isEmpty() || allowed == null ? Map.<String, String>of()
+                : applyHints(hints, allowed, stats, holdings, hidden);
+        return new Insights(List.copyOf(kpis), ChartPlanner.plan(stats, hidden, ChartPlanner.TOP_N, forced));
+    }
+
+    /**
+     * Judges each hint with the validator against the live statistics. Returns the kinds to force, by statistics id.
+     * A hint for a source and field the rules do not chart yet adds those statistics at the end of the list (after
+     * the rules' own charts, which keep their places). Only a status or type field of a holding source, counted by
+     * record, has statistics here; any other hint finds none, is rejected by the validator, and the rules decide.
+     */
+    private static Map<String, String> applyHints(List<ChartHint> hints, ChartSpecValidator.Allowed allowed, List<Stats> stats,
+                                                  List<HoldingData> holdings, Set<String> masked) {
+        var pool = new ArrayList<>(stats);
+        var candidates = new ArrayList<Stats>();
+        var proposals = new ArrayList<ChartSpecValidator.Proposal>();
+        for (var hint : hints) {
+            var fresh = candidate(hint, holdings, masked);
+            Stats found = fresh;
+            if (fresh != null) {
+                var same = stats.stream().filter(s -> s.sourceId().equals(fresh.sourceId()) && s.fields().equals(fresh.fields())).findFirst();
+                if (same.isPresent()) found = same.get();
+                else if (pool.stream().noneMatch(s -> s.id().equals(fresh.id()))) pool.add(fresh);
+            }
+            candidates.add(found);
+            proposals.add(new ChartSpecValidator.Proposal(hint.kind(), hint.sourceId(), hint.fields(), hint.measure(), 1, 0));
+        }
+        var verdicts = ChartSpecValidator.validate(proposals, pool, allowed);
+        var forced = new LinkedHashMap<String, String>();
+        for (int i = 0; i < verdicts.size(); i++) {
+            var found = candidates.get(i);
+            if (!verdicts.get(i).accepted() || found == null) continue;
+            forced.putIfAbsent(found.id(), hints.get(i).kind());
+            if (!stats.contains(found)) stats.add(found);
+        }
+        return forced;
+    }
+
+    /** The statistics a hint would be drawn from: records of one holding source grouped by its status or type field. */
+    private static Stats candidate(ChartHint hint, List<HoldingData> holdings, Set<String> masked) {
+        if (hint.measure() != null || hint.fields().size() != 1) return null;
+        var field = hint.fields().getFirst();
+        for (var d : holdings) {
+            var h = d.source();
+            if (!id(h).equals(hint.sourceId()) || hidden(masked, h.module(), field)) continue;
+            boolean status = field.equals(h.statusField());
+            if (!status && !field.equals(h.typeField())) return null;
+            var chart = groups(h.label() + " by " + (status ? "status" : "type"), status ? "Status" : "Type", qualified(h.module(), field), d,
+                    status ? Holding::status : Holding::type);
+            // The same statistics the rules would use, under a hint id (applyHints reuses the rules' own when it is the same chart).
+            return new Stats("hint:" + hint.id(), chart.sourceId(), chart.shape(), chart.title(), chart.dimension(), chart.measure(),
+                    chart.unit(), chart.currency(), chart.mixedCurrency(), chart.state(), chart.partial(), chart.rows(), chart.spanMonths(),
+                    chart.points(), chart.fields(), chart.notes());
+        }
+        return null;
     }
 
     // ---- tiles

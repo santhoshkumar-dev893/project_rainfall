@@ -1,5 +1,6 @@
 package com.c360.setup;
 
+import com.c360.ai.AiSuggestions;
 import com.c360.pack.ConfigOp;
 import com.c360.pack.DomainPack;
 import java.util.List;
@@ -7,7 +8,13 @@ import java.util.List;
 /** The setup editor's view of a draft: the effective pack, the overrides, the schema to pick from and the checks. */
 public record DraftView(long revision, String domain, double confidence, DomainPack pack, List<ConfigOp> overrides,
                         SchemaView schema, Validation validation, List<SourceView> sources, List<String> maskFloor,
-                        Long liveVersion) {
+                        Long liveVersion, AiSuggestions aiSuggestions) {
+
+    /** The view before AI suggestions existed; they read as off. */
+    public DraftView(long revision, String domain, double confidence, DomainPack pack, List<ConfigOp> overrides,
+                     SchemaView schema, Validation validation, List<SourceView> sources, List<String> maskFloor, Long liveVersion) {
+        this(revision, domain, confidence, pack, overrides, schema, validation, sources, maskFloor, liveVersion, AiSuggestions.off());
+    }
 
     public record SchemaView(List<ModuleView> modules, List<RelatedListView> customerRelatedLists,
                              List<Candidate> customerCandidates) {}
