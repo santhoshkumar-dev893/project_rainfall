@@ -5,9 +5,10 @@ import java.util.Map;
 /**
  * One typed override on top of the generated draft. op is one of DISABLE_SOURCE, ENABLE_SOURCE, SET_FIELD,
  * SET_LABEL, SET_CUSTOMER_FIELD, SET_CUSTOMER_MODULE, ADD_HOLDING, ADD_TIMELINE, ADD_MASK, REMOVE_MASK,
- * ACCEPT_CHART_HINT; which of the other fields it uses depends on the op. A source id is module + "|" + relatedList.
+ * ACCEPT_CHART_HINT, REMOVE_CHART_HINT; which of the other fields it uses depends on the op. A source id is module + "|" + relatedList.
  * ACCEPT_CHART_HINT is sent with only a suggestionId; the server replaces it with the stored suggestion as hint
- * (a hint sent by a client is never trusted).
+ * (a hint sent by a client is never trusted). REMOVE_CHART_HINT takes the same suggestionId and drops that hint
+ * from the draft; the suggestion itself stays available.
  */
 public record ConfigOp(String op, String sourceId, String role, String field, String label, String module,
                        String relatedList, String channel, Map<String, String> fields,
@@ -30,6 +31,10 @@ public record ConfigOp(String op, String sourceId, String role, String field, St
     /** What an admin sends: the id of one accepted AI suggestion. */
     public static ConfigOp acceptChartHint(String suggestionId) {
         return new ConfigOp("ACCEPT_CHART_HINT", null, null, null, null, null, null, null, null, suggestionId, null);
+    }
+    /** What an admin sends to take an accepted AI chart back out of the draft. */
+    public static ConfigOp removeChartHint(String suggestionId) {
+        return new ConfigOp("REMOVE_CHART_HINT", null, null, null, null, null, null, null, null, suggestionId, null);
     }
     /** What the server stores: the suggestion resolved to a hint. */
     public static ConfigOp acceptChartHint(String suggestionId, ChartHint hint) {

@@ -180,6 +180,38 @@
     const fieldOptions = (fields) => fields.map((f) => ({ value: f.api, text: `${f.label || f.api} (${f.type})` }));
 
     // ---- rendering the draft ---------------------------------------------------------------------------------
+    const CHART_NAMES = { donut: "Donut", bar: "Bar", column: "Column", line: "Line", table: "Table" };
+    // Mirrors ChartHint.MAX on the engine, which enforces it.
+    const MAX_HINTS = 4;
+    // The AI suggestions panel. ai.state: off, ok, failed or skipped; note is a fixed sentence from the engine.
+    // chosen is the draft's own list of accepted charts (layout.chartHints). It is shown in every state, so a chart can
+    // always be removed, even after a re-scan or an engine restart has dropped the suggestion it came from.
+    function aiPanel(ai, sources, chosen) {
+      const nameOf = (id) => { const s = (sources || []).find((x) => x.id === id); return s ? (s.label || s.module) : id; };
+      const describe = (pr) => {
+        const kind = Object.prototype.hasOwnProperty.call(CHART_NAMES, pr.kind) ? CHART_NAMES[pr.kind] : pr.kind;
+        return `${esc(kind)} chart of ${esc(nameOf(pr.sourceId))}: ${esc((pr.fields || []).join(", "))}${pr.measure ? `, measured by ${esc(pr.measure)}` : ", counting records"}`;
+      };
+      const hints = (chosen || []).filter((h) => h && h.id);
+      const taken = new Set(hints.map((h) => h.id));
+      const full = taken.size >= MAX_HINTS;
+      let html = `<section class="c360-panel"><h3>AI chart suggestions</h3>`;
+      if (hints.length) {
+        html += `<h4>Charts chosen for the draft</h4><ul class="timeline">${hints.map((h) => `<li>${describe(h)}<br><small>${esc(h.reason || "")}</small>
+          <br><button type="button" class="c360-btn" data-act="rmhint" data-id="${esc(h.id)}">Remove</button></li>`).join("")}</ul>`;
+      }
+      if (!ai || ai.state === "off") return html + `<p class="empty">AI suggestions are turned off. The charts follow the built-in rules.</p></section>`;
+      if (ai.state !== "ok") return html + `<p class="empty">${esc(ai.note || "No suggestions for this draft.")}</p></section>`;
+      const open = (ai.accepted || []).filter((a) => a && a.proposal && !taken.has(a.id)).map((a) =>
+        `<li>${describe(a.proposal)}<br><small>${esc(a.proposal.reason || "")}</small>
+          <br><button type="button" class="c360-btn" data-act="accepthint" data-id="${esc(a.id)}"${full ? " disabled" : ""}>Use this chart</button></li>`).join("");
+      const rejected = (ai.rejected || []).filter((r) => r && r.proposal).map((r) => `<li>${describe(r.proposal)}<br><small>Not used: ${esc(r.reason || "it does not fit the data")}</small></li>`).join("");
+      html += `<p class="c360-note">The AI saw only field names, types and counts, never customer values. Each chart is checked against your data before it is drawn.${full ? ` The limit of ${MAX_HINTS} chosen charts is reached.` : ""}</p>
+        <ul class="timeline">${open || `<li class="empty">${hints.length ? "No more suggestions." : "No usable suggestions."}</li>`}</ul>
+        ${rejected ? `<details><summary>${(ai.rejected || []).length} not used</summary><ul class="timeline">${rejected}</ul></details>` : ""}`;
+      return html + `</section>`;
+    }
+
     function render() {
       const el = $("draft");
       if (!draft) { el.innerHTML = ""; $("previewPanel").hidden = true; return; }
@@ -248,6 +280,10 @@
         <div class="c360-form"><label for="maskAdd">Hide another field</label>
         ${select(`id="maskAdd"`, maskOptions, "", "Choose a field")}
         <button type="button" class="c360-btn" data-act="addmask">Hide field</button></div>${errorsAt("maskedFields")}</section>`;
+
+      // AI chart suggestions. Everything here comes from the engine and is shown as plain text. Accepting only stores a
+      // hint in the draft; the engine checks it against real data again whenever a chart is drawn.
+      html += aiPanel(draft.aiSuggestions, sources, (p.layout && p.layout.chartHints) || []);
 
       // Validation summary + actions
       const errs = (v.errors || []).map((e) => `<li class="c360-err"><code>${esc(e.where)}</code> ${esc(e.message)}</li>`).join("");
@@ -410,6 +446,8 @@
       userAction();
       const act = btn.dataset.act;
       if (act === "rmmask") return guarded("mask", btn, () => mutate([{ op: "REMOVE_MASK", field: btn.dataset.field }], "Field is no longer hidden."));
+      if (act === "accepthint") return guarded("hint", btn, () => mutate([{ op: "ACCEPT_CHART_HINT", suggestionId: btn.dataset.id }], "Chart added to the draft."));
+      if (act === "rmhint") return guarded("hint", btn, () => mutate([{ op: "REMOVE_CHART_HINT", suggestionId: btn.dataset.id }], "Chart removed from the draft."));
       if (act === "addmask") {
         const v = $("maskAdd").value;
         if (!v) return setStatus("Choose a field to hide first.", true);
@@ -482,12 +520,17 @@
     });
 
     ZOHO.embeddedApp.on("PageLoad", async function () {
+      // The org id comes from the engine, which reads it from Zoho for this user's token. ZOHO.CRM.CONFIG.getOrgInfo()
+      // was observed on the live CRM to give an id the engine refused ("This org is not yours"); not verified in this repo.
+      let meError = "";
       try {
-        const org = await withTimeout(ZOHO.CRM.CONFIG.getOrgInfo());
-        const info = org && org.org && org.org[0];
-        tenant = info && info.id != null ? String(info.id) : "";
-      } catch (e) { tenant = ""; }
-      if (!tenant) { setStatus("Couldn't read the CRM org id from Zoho. Reload the page.", true); $("scan").disabled = true; $("reload").disabled = true; return; }
+        const res = await withTimeout(ZOHO.CRM.CONNECTION.invoke(CONNECTION, { url: `${API}/api/v1/me`, method: "GET", param_type: 1 }));
+        let body = res && res.details ? (res.details.statusMessage !== undefined ? res.details.statusMessage : res.details) : res;
+        if (typeof body === "string") { try { body = JSON.parse(body); } catch (e) { /* leave as text */ } }
+        if (body && typeof body.status === "number" && body.status >= 400) meError = body.detail || `Request failed: ${body.status}`;
+        tenant = body && body.orgId != null ? String(body.orgId) : "";
+      } catch (e) { tenant = ""; meError = e && e.message ? e.message : ""; }
+      if (!tenant) { setStatus(`Couldn't read the CRM org id${meError ? ": " + meError : ""}. Reload the page.`, true); $("scan").disabled = true; $("reload").disabled = true; return; }
       await Promise.all([loadDraft(), refreshSide()]);
     });
     ZOHO.embeddedApp.init();

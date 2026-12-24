@@ -289,6 +289,11 @@ final class DraftComposer {
                 if (st.hints.size() >= ChartHint.MAX && !st.hints.containsKey(h.id())) return "at most " + ChartHint.MAX + " chart hints";
                 st.hints.put(h.id(), h);
             }
+            case "REMOVE_CHART_HINT" -> {
+                var id = op.suggestionId();
+                if (id == null || !id.matches("[0-9a-f]{12}")) return "the suggestion id is missing or malformed";
+                st.hints.remove(id);   // not in the draft: nothing to do
+            }
             default -> { return "unknown op " + op.op(); }
         }
         return null;

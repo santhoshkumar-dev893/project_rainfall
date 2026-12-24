@@ -197,6 +197,23 @@ class AiHintsTest {
     }
 
     @Test
+    void anAcceptedHintCanBeRemovedAgainAndTheSuggestionStaysAvailable() {
+        var id = scanWithSuggestion();
+        setup.overrides("bank1", setup.draftView("bank1").revision(), List.of(ConfigOp.acceptChartHint(id)), "admin");
+        var removed = setup.overrides("bank1", setup.draftView("bank1").revision(), List.of(ConfigOp.removeChartHint(id)), "admin");
+        assertThat(ChartHint.from(removed.pack().layout())).isEmpty();
+        assertThat(removed.aiSuggestions().accepted()).extracting(a -> a.id()).contains(id);
+        // Removing one that is not in the draft changes nothing; a malformed id is a bad request.
+        var again = setup.overrides("bank1", setup.draftView("bank1").revision(), List.of(ConfigOp.removeChartHint(id)), "admin");
+        assertThat(ChartHint.from(again.pack().layout())).isEmpty();
+        assertThatThrownBy(() -> setup.overrides("bank1", setup.draftView("bank1").revision(), List.of(ConfigOp.removeChartHint("../x")), "a"))
+                .isInstanceOf(IllegalArgumentException.class);
+        // It can be accepted again afterwards.
+        var back = setup.overrides("bank1", setup.draftView("bank1").revision(), List.of(ConfigOp.acceptChartHint(id)), "admin");
+        assertThat(ChartHint.from(back.pack().layout())).hasSize(1);
+    }
+
+    @Test
     void anUnknownRejectedOrMissingSuggestionIdIsABadRequest() {
         scanWithSuggestion();
         var revision = setup.draftView("bank1").revision();
