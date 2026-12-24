@@ -71,11 +71,13 @@ public class SchemaScanner {
         return f.get("mask_details") instanceof Map<?, ?>;
     }
 
-    /** Zoho's AI governance setting: may this field's data be sent to external AI models? */
+    /**
+     * Zoho's AI governance setting: may this field's data be sent to external AI models? A field with no governance
+     * setting is allowed (the org never restricted it); one with a setting we cannot read as a list is not.
+     */
     private static boolean aiAllowed(Map<String, Object> f) {
-        return !(f.get("ai_governance") instanceof Map<?, ?> g)
-                || !(g.get("accessible_to_models") instanceof List<?> l)
-                || l.contains("external");
+        if (!(f.get("ai_governance") instanceof Map<?, ?> g)) return true;
+        return g.get("accessible_to_models") instanceof List<?> l && l.contains("external");
     }
 
     private static String str(Object o) { return o == null ? null : o.toString(); }

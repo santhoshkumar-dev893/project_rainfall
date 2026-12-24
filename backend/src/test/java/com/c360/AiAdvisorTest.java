@@ -207,7 +207,7 @@ class AiAdvisorTest {
         return new AiProperties(enabled, url, key, org, env, cid, secret, refresh, 0, 0, 0, 0);
     }
 
-    private static final String HTTPS = "https://quickml.invalid/generate";
+    private static final String HTTPS = "https://quickml.catalyst.zoho.com/generate";
 
     private static LayoutAdvisor build(AiProperties p) {
         return LayoutAdvisors.create(p, "https://accounts.invalid", RestClient.builder());
@@ -234,8 +234,10 @@ class AiAdvisorTest {
         assertThat(build(props(true, HTTPS, KEY, ORG, "Production", "c", SECRET, REFRESH)).status()).isEqualTo("on");
         assertThat(build(props(true, HTTPS, KEY, ORG, null, "c", SECRET, REFRESH))).as("environment defaults to Development")
                 .isInstanceOf(QuickMlAdvisor.class);
-        for (var bad : List.of("http://quickml.invalid/generate", "ftp://x/y", "file:///etc/passwd", "https://user:pw@quickml.invalid/x",
-                "https:///nohost", "not a url", "https://quickml.invalid/x#frag")) {
+        // Each odd URL below is on a Zoho host, so only its own flaw can reject it; evil.example tests the host rule.
+        for (var bad : List.of("http://quickml.catalyst.zoho.com/generate", "ftp://x/y", "file:///etc/passwd",
+                "https://user:pw@quickml.catalyst.zoho.com/x", "https:///nohost", "not a url",
+                "https://quickml.catalyst.zoho.com/x#frag", "https://quickml.evil.example/generate")) {
             assertThat(build(props(true, bad, KEY, ORG, "Development", "c", SECRET, REFRESH))).as(bad).isInstanceOf(NoAdvisor.class);
         }
         assertThat(build(props(true, HTTPS, KEY, ORG, "Staging", "c", SECRET, REFRESH))).isInstanceOf(NoAdvisor.class);

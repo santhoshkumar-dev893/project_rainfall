@@ -57,11 +57,26 @@ public record AiProperties(
         try {
             var u = new URI(quickmlUrl.trim());
             boolean ok = "https".equalsIgnoreCase(u.getScheme()) && u.getHost() != null && !u.getHost().isBlank()
-                    && u.getUserInfo() == null && u.getFragment() == null;
+                    && u.getUserInfo() == null && u.getFragment() == null && zohoHost(u.getHost());
             return ok ? u : null;
         } catch (java.net.URISyntaxException e) {
             return null;
         }
+    }
+
+    /** Zoho's own domains only: the endpoint key and the QuickML token must never be sent to another host. */
+    private static final java.util.List<String> ZOHO_SUFFIXES = java.util.List.of(".zoho.com", ".zoho.in", ".zoho.eu",
+            ".zoho.com.au", ".zoho.jp", ".zoho.sa", ".zohocloud.ca", ".zoho.com.cn");
+
+    private static boolean zohoHost(String host) {
+        var h = host.toLowerCase(java.util.Locale.ROOT);
+        return ZOHO_SUFFIXES.stream().anyMatch(h::endsWith);
+    }
+
+    /** The secrets are left out, so a log line or an exception that prints the settings never shows them. */
+    @Override public String toString() {
+        return "AiProperties[enabled=" + enabled + ", quickmlHost=" + (endpoint() == null ? null : endpoint().getHost()) + ", environment=" + environment
+                + ", timeoutMs=" + timeoutMs + ", dailyCap=" + dailyCap + ", endpointKey/clientSecret/refreshToken=<hidden>]";
     }
 
     private static boolean present(String s) { return s != null && !s.isBlank(); }

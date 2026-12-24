@@ -101,7 +101,7 @@ otherwise nothing is ever sent):
 | Variable | Meaning | Secret |
 |---|---|---|
 | C360_AI_ENABLED | `true` to turn it on (default `false`) | no |
-| C360_QUICKML_URL | the endpoint's generate URL; https only, no user info, never redirected | no |
+| C360_QUICKML_URL | the endpoint's generate URL; https only, no user info, host must end in a Zoho domain (.zoho.com, .zoho.in, .zoho.eu, .zoho.com.au, .zoho.jp, .zoho.sa, .zohocloud.ca, .zoho.com.cn), never redirected | no |
 | C360_QUICKML_ENVIRONMENT | `Development` (default) or `Production` | no |
 | C360_QUICKML_CATALYST_ORG | the Catalyst org id sent as `CATALYST-ORG` | no |
 | C360_QUICKML_ENDPOINT_KEY | sent as `x-quickml-endpoint-key` | yes |
@@ -154,7 +154,7 @@ be a holding. Other domains have no templates.
 
 ## Security model
 - **Every API call needs a Zoho sign-in.** Inside CRM the widget calls the engine through the Zoho CRM
-  connection `c360engine`, which adds the signed-in user's own Zoho token. The engine asks Zoho who owns
+  connection `c360engine`, which is meant to add the signed-in user's own Zoho token. Whether Zoho sends that user's token or the connecting admin's is not verified yet (see `docs/LIVE-TEST.md`, Step D); if it is the admin's, the engine cannot tell users apart. The engine asks Zoho who owns
   the token (`/users?type=CurrentUser`, `/org`), and the org id in the URL must be that org. No token: 401.
   Another org's id: 403.
 - **The engine reads CRM with the caller's own token**, so a user only ever sees what Zoho already lets
@@ -181,8 +181,9 @@ Environment variables. On Catalyst they go in `app-config.json` (see below), bec
 
 | Variable | Where | Example |
 |---|---|---|
-| ZOHO_API_BASE | everywhere | https://www.zohoapis.in/crm/v8 (default) |
-| C360_ALLOWED_ORIGINS | everywhere | origins the widget is served from (CORS) |
+| ZOHO_ACCOUNTS_URL | everywhere | https://accounts.zoho.com for the US data center; the code default is the India one, https://accounts.zoho.in |
+| ZOHO_API_BASE | everywhere | https://www.zohoapis.com/crm/v8 for the US; the code default is https://www.zohoapis.in/crm/v8 |
+| C360_ALLOWED_ORIGINS | everywhere | origins the widget is served from (CORS), for example `https://*.zoho.com,https://*.zohoplatform.com` for the US |
 | ZOHO_CLIENT_ID / _SECRET / _REFRESH_TOKEN | local `.env` only | Self Client, read-only scopes |
 | C360_DEV_ORG | local `.env` only | your CRM org id |
 | C360_AI_ENABLED | everywhere | `false` (default); `true` turns AI layout suggestions on, see below |
@@ -193,20 +194,23 @@ Run locally: fill `backend/.env` from `.env.example`, then `./run-local.sh` (dev
 `./scan.sh <ORG> <recordId>` to scan, approve and fetch one 360.
 
 ### Getting the refresh token (once)
-1. api-console.zoho.in -> Add Client -> Self Client.
+Only for local dev mode. A deployed engine needs no refresh token. Use the console and accounts host of your data
+center: `.com` for the US, `.in` for India. The token, client and URLs must all come from the same one.
+1. api-console.zoho.com (US) or api-console.zoho.in (India) -> Add Client -> Self Client.
 2. Generate Code with scope `ZohoCRM.modules.READ,ZohoCRM.settings.READ,ZohoCRM.users.READ,ZohoCRM.org.READ,ZohoCRM.coql.READ` (all read-only).
 3. Exchange it within its validity window:
-   `curl -X POST "https://accounts.zoho.in/oauth/v2/token" -d grant_type=authorization_code -d client_id=... -d client_secret=... -d code=...`
-   and keep the `refresh_token` from the response.
+   `curl -X POST "https://accounts.zoho.com/oauth/v2/token" -d grant_type=authorization_code -d client_id=... -d client_secret=... -d code=...`
+   (use `accounts.zoho.in` for India) and keep the `refresh_token` from the response.
 
 ### Deploy to Catalyst AppSail
-Your Catalyst org is on the India DC and already has a Development project, **Project-Rainfall** (no AppSail yet).
-1. `npm i -g zcatalyst-cli`, `catalyst login`, then in `backend/` run `catalyst init` and pick Project-Rainfall.
+The example config is set for the US data center. For another data center change the three Zoho URLs in it.
+A deployed engine needs no Zoho secret: the widget calls it through a CRM connection that carries a token.
+1. `npm i -g zcatalyst-cli`, `catalyst login`, then in `backend/` run `catalyst init` and pick your Catalyst project.
 2. `catalyst appsail:add` (stack Java 21, build path `./dist`). This creates `app-config.json`.
-3. Copy the contents of `app-config.example.json` into `app-config.json` and fill in the three Zoho values.
-   `app-config.json` is in `.gitignore`, so the secrets never get committed.
-4. Test locally first: `catalyst serve`, then hit `/actuator/health` and `/api/v1/customers/<contactId>/360`.
-5. `catalyst deploy appsail --name customer-360-api -ni` (the predeploy script builds the jar into `dist/`).
+3. Copy the contents of `app-config.example.json` into `app-config.json`. `app-config.json` is in `.gitignore`, so
+   anything you add to it never gets committed. The AI settings stay off until the AI step is tested.
+4. Test locally first: `catalyst serve`, then hit `/actuator/health`. The customer routes need a Zoho sign-in (see Security model).
+5. `catalyst deploy appsail --name customer-360-api -ni` (the predeploy script builds the jar into `dist/`). The `-ni` flag is not confirmed on the Catalyst pages I could open; if the CLI rejects it, drop it.
 6. Check the Development URL, and promote to Production only after that.
 
 Notes: the app reads `X_ZOHO_CATALYST_LISTEN_PORT` (set by AppSail) and starts in about 4 seconds, inside AppSail's 10-second limit.
@@ -235,7 +239,8 @@ never touched by a scan, an override or a discard.
 
 **Draft view, AI (additive).** `GET /setup/draft` and the override response also carry `aiSuggestions` (see "AI layout
 suggestions"); it reads `{"state": "off", ...}` when AI is off. The override op `ACCEPT_CHART_HINT` takes a
-`suggestionId`.
+`suggestionId`; `REMOVE_CHART_HINT` takes one back out of the draft. The setup screen lists the draft's chosen charts
+from `pack.layout.chartHints`, so one can always be removed.
 
 **Customer 360 response, `profile.fields` (additive).** `GET /customers/{id}/360` and the draft preview now also carry
 `profile.fields`: a list of `{key, label, value, group, type, masked}` built from the customer record's own fields, read
@@ -256,7 +261,7 @@ refused keeps its tab and says so. Role views and actions are not part of it yet
 Override ops: `DISABLE_SOURCE`, `ENABLE_SOURCE`, `SET_FIELD` (role `nameField|valueField|statusField|typeField|refField|timeField|summaryField|kindField`),
 `SET_LABEL`, `SET_CUSTOMER_FIELD` (role `displayName|organisation|segment|email|phone|industry|owner`), `SET_CUSTOMER_MODULE`
 (clears the customer fields so they are picked again, and re-points the scanned sources at the new module), `ADD_HOLDING`, `ADD_TIMELINE`, `ADD_MASK`, `REMOVE_MASK`,
-`ACCEPT_CHART_HINT` (`suggestionId` of an accepted AI suggestion).
+`ACCEPT_CHART_HINT` (`suggestionId` of an accepted AI suggestion), `REMOVE_CHART_HINT` (the same `suggestionId`; nothing happens if that chart is not in the draft, a malformed id is a 400).
 The contacts source also takes `SET_FIELD` (role `nameField|emailField|phoneField|roleField`), `SET_LABEL` and enable or disable.
 A source id is `module|relatedList` (the related list may be `lookup:<Field>`). An override whose target is gone
 after a re-scan is kept and shown as a warning.
