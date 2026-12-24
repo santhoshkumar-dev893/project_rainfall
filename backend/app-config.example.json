@@ -9,8 +9,9 @@
     "predeploy": "mvn -q -B -DskipTests package && mkdir -p dist && cp target/customer-360-api.jar dist/"
   },
   "env_variables": {
-    "ZOHO_API_BASE": "https://www.zohoapis.in/crm/v8",
-    "C360_ALLOWED_ORIGINS": "https://*.zoho.in,https://*.zohoplatform.com",
+    "ZOHO_ACCOUNTS_URL": "https://accounts.zoho.com",
+    "ZOHO_API_BASE": "https://www.zohoapis.com/crm/v8",
+    "C360_ALLOWED_ORIGINS": "https://*.zoho.com,https://*.zohoplatform.com",
     "C360_AI_ENABLED": "false",
     "C360_QUICKML_ENVIRONMENT": "Development"
   }

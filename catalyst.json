@@ -1,0 +1,8 @@
+{
+  "appsail": [
+    {
+      "source": "backend",
+      "name": "customer-360-api"
+    }
+  ]
+}

@@ -29,14 +29,21 @@
     ZOHO.embeddedApp.on("PageLoad", async function (ctx) {
       var el = document.getElementById("c360");
       el.request = function (url) { return viaConnection(url, "GET"); };
-      var org = await ZOHO.CRM.CONFIG.getOrgInfo();
-      var info = org && org.org && org.org[0];
+      // The org id comes from the engine, which reads it from Zoho for this user's token. ZOHO.CRM.CONFIG.getOrgInfo()
+      // was observed on the live CRM to give an id the engine refused ("This org is not yours"); not verified in this repo.
+      var me = null, meError = "";
+      try { me = await viaConnection(el.getAttribute("api-base") + "/api/v1/me", "GET"); }
+      catch (e) { meError = e && e.message ? e.message : "unknown error"; }
+      var orgId = me && me.orgId;
       var customerId = Array.isArray(ctx.EntityId) ? ctx.EntityId[0] : ctx.EntityId;
-      if (!info || !info.id || !customerId) {   // never send the text "undefined" as the tenant or the record id
-        el.innerHTML = '<p class="error" role="alert">Couldn\'t read the CRM org or the open record from Zoho.</p>';
+      if (!orgId || !customerId) {   // never send the text "undefined" as the tenant or the record id
+        var p = document.createElement("p");
+        p.className = "error"; p.setAttribute("role", "alert");
+        p.textContent = "Couldn't read the CRM org or the open record" + (meError ? ": " + meError : ".");
+        el.replaceChildren(p);
         return;
       }
-      el.setAttribute("tenant", String(info.id));   // must match the org id Zoho returns to the engine
+      el.setAttribute("tenant", String(orgId));
       el.setAttribute("customer-id", String(customerId));
     });
     ZOHO.embeddedApp.init();

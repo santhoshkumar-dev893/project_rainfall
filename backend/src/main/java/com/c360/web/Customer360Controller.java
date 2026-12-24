@@ -165,7 +165,14 @@ public class Customer360Controller {
     }
 
     private static void ownOrg(String tenant, Caller caller) {
-        if (!tenant.equals(caller.orgId())) throw ApiAccessException.forbidden("This org is not yours.");
+        // Both ids in the message: org ids are not secrets, and they show which side differs when the widget's
+        // org id and the one Zoho returns for the caller's token disagree.
+        if (!tenant.equals(caller.orgId())) {
+            // The URL text is echoed only when it looks like an org id; anything else could be markup or very long.
+            var sent = tenant.matches("[A-Za-z0-9_-]{1,32}") ? "org " + tenant : "an id that is not a valid org id";
+            throw ApiAccessException.forbidden("This org is not yours. The widget sent " + sent
+                    + ", but your Zoho sign-in belongs to org " + caller.orgId() + ".");
+        }
     }
 
     private static void admin(String tenant, Caller caller) {

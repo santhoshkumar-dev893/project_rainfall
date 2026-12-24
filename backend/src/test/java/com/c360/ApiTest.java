@@ -28,6 +28,7 @@ class ApiTest {
             return token -> switch (token) {
                 case "admin-of-org1" -> new Caller("org1", "u1", true, token);
                 case "user-of-org1" -> new Caller("org1", "u2", false, token);
+                case "user-of-org2" -> new Caller("org2", "u9", false, token);
                 default -> throw ApiAccessException.unauthorized("Your Zoho sign-in could not be verified.");
             };
         }
@@ -44,6 +45,35 @@ class ApiTest {
     void noTokenMeansNoData() throws Exception {
         assertThat(call("GET", "/api/v1/tenants/org1/customers/123/360", null).statusCode()).isEqualTo(401);
         assertThat(call("POST", "/api/v1/tenants/org1/setup/scan", null).statusCode()).isEqualTo(401);
+    }
+
+    @Test
+    void meReturnsTheCallersOwnOrg() throws Exception {
+        assertThat(call("GET", "/api/v1/me", null).statusCode()).isEqualTo(401);
+        assertThat(call("GET", "/api/v1/me", "made-up").statusCode()).isEqualTo(401);
+        var r = call("GET", "/api/v1/me", "user-of-org1");
+        assertThat(r.statusCode()).isEqualTo(200);
+        // Exactly the org id: no user id, admin flag or token.
+        assertThat(r.body()).isEqualTo("{\"orgId\":\"org1\"}");
+        assertThat(call("GET", "/api/v1/me", "user-of-org2").body()).isEqualTo("{\"orgId\":\"org2\"}");
+        // A client-supplied org never changes the answer.
+        assertThat(call("GET", "/api/v1/me?orgId=org2", "user-of-org1").body()).isEqualTo("{\"orgId\":\"org1\"}");
+    }
+
+    @Test
+    void anotherOrgMessageNamesOnlyTheTwoOrgIds() throws Exception {
+        var r = call("GET", "/api/v1/tenants/evil/ui-config", "user-of-org1");
+        assertThat(r.statusCode()).isEqualTo(403);
+        assertThat(r.body()).contains("evil").contains("org1").doesNotContain("user-of-org1").doesNotContain("u2");
+    }
+
+    @Test
+    void theOrgMessageDoesNotRepeatTextThatIsNotAnOrgId() throws Exception {
+        var r = call("GET", "/api/v1/tenants/evil.example.com/ui-config", "user-of-org1");
+        assertThat(r.statusCode()).isEqualTo(403);
+        assertThat(r.body()).doesNotContain("evil.example").contains("org1");
+        var long64 = "a".repeat(200);
+        assertThat(call("GET", "/api/v1/tenants/" + long64 + "/ui-config", "user-of-org1").body()).doesNotContain(long64);
     }
 
     @Test
